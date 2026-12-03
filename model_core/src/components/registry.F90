@@ -14,6 +14,7 @@ module registry_mod
   use conversions_mod, only : conv_to_string
   use state_mod, only : model_state_type
   use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_logical, options_get_array_size
+  use gpu_dispatch_mod, only : kernel_entry_type
   use logging_mod, only : LOG_INFO, LOG_ERROR, LOG_WARN, log_master_log, log_is_master
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
   use prognostics_mod, only : prognostic_field_type
@@ -26,7 +27,8 @@ module registry_mod
 #endif
 
   integer, parameter :: GROUP_TYPE_WHOLE=0, & !< Execute the callbacks in this group once per timestep
-       GROUP_TYPE_COLUMN=1 !< Execute the callbacks in this group for each column per timestep
+       GROUP_TYPE_COLUMN=1, & !< Execute the callbacks in this group for each column per timestep
+       GROUP_TYPE_INTERCHANGE=3 !< Column components, but each component sweeps all columns before the next runs
 
   type(list_type), save :: field_information
 
@@ -59,6 +61,7 @@ module registry_mod
 
   type(map_type), dimension(:), allocatable :: timestep_callbacks !< Callback hooks for the timestep stage
 
+  public get_group_timestep_callbacks, GROUP_TYPE_INTERCHANGE
   public GROUP_TYPE_WHOLE, GROUP_TYPE_COLUMN, group_descriptor_type, register_component, deregister_component, &
        execute_initialisation_callbacks, execute_timestep_callbacks, &
        execute_finalisation_callbacks, get_component_info, get_all_registered_components, free_registry, init_registry, &
@@ -297,6 +300,29 @@ contains
     end if
   end subroutine execute_timestep_callbacks
 
+  !> The timestep callbacks of a group in execution order, as (name, procedure) pairs
+  !! @param group_id The group
+  !! @param entries Allocated here, one per enabled member with a timestep callback
+  subroutine get_group_timestep_callbacks(group_id, entries)
+    integer, intent(in) :: group_id
+    type(kernel_entry_type), dimension(:), allocatable, intent(inout) :: entries
+
+    integer :: i, n
+    class(*), pointer :: cb_data
+
+    if (allocated(entries)) deallocate(entries)
+    n=c_size(timestep_callbacks(group_id))
+    allocate(entries(n))
+    do i=1, n
+      entries(i)%name=c_key_at(timestep_callbacks(group_id), i)
+      cb_data=>c_generic_at(timestep_callbacks(group_id), i)
+      select type(cb_data)
+      type is (pointer_wrapper_timestep_type)
+        entries(i)%ptr => cb_data%ptr
+      end select
+    end do
+  end subroutine get_group_timestep_callbacks
+
   !> Calls all finalisation callbacks with the specified state
   !! @param currentState The current model state which may (and often is) modified
   subroutine execute_finalisation_callbacks(current_state)
@@ -494,6 +520,8 @@ contains
           group_description%type=0
         else if (trim(group_type) .eq. "column") then
           group_description%type=1
+        else if (trim(group_type) .eq. "interchange") then
+          group_description%type=GROUP_TYPE_INTERCHANGE
         else if (trim(group_type) .eq. "slice") then
           group_description%type=2
         else

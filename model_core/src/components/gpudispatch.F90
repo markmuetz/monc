@@ -1,0 +1,134 @@
+!> Dispatch of timestep callbacks to whole-field (GPU) kernels, for the GPU port.
+!!
+!! A component's timestep callback can have a whole-field replacement ("kernel"), registered by name with
+!! register_whole_kernel (the gpu_dyn component does this at initialisation). For each component, the options
+!! choose how it runs:
+!!   gpu_components  = list of component names (or "all"): run the registered kernel instead of the callback
+!!   twin_components = list (or "all"): run the CPU callback and the kernel on the same input state and compare
+!!                     (see twin_mod); twin_keep=cpu|gpu chooses which result continues (default cpu)
+!! Components with no registered kernel always run their CPU callback.
+module gpu_dispatch_mod
+  use datadefn_mod, only : STRING_LENGTH
+  use monc_component_mod, only : component_timestep
+  use collections_mod, only : hashmap_type
+  use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_array_size
+  use logging_mod, only : LOG_INFO, LOG_ERROR, log_master_log
+  implicit none
+
+#ifndef TEST_MODE
+  private
+#endif
+
+  integer, parameter, public :: DISPATCH_CPU=0, DISPATCH_GPU=1, DISPATCH_TWIN=2
+  integer, parameter :: MAX_KERNELS=64
+
+  !> A named timestep procedure: a registered kernel, or a cached CPU callback of a group
+  type, public :: kernel_entry_type
+    character(len=STRING_LENGTH) :: name
+    procedure(component_timestep), nopass, pointer :: ptr => null()
+  end type kernel_entry_type
+
+  type(kernel_entry_type), save :: kernels(MAX_KERNELS)
+  integer, save :: nkernels=0
+  character(len=STRING_LENGTH), dimension(:), allocatable, save :: gpu_list, twin_list
+  logical, save :: dispatch_initialised=.false.
+
+  public register_whole_kernel, get_whole_kernel, dispatch_mode, init_dispatch, dispatch_active
+contains
+
+  !> Reads gpu_components and twin_components from the options database
+  subroutine init_dispatch(options_database)
+    type(hashmap_type), intent(inout) :: options_database
+
+    call read_list(options_database, "gpu_components", gpu_list)
+    call read_list(options_database, "twin_components", twin_list)
+    dispatch_initialised=.true.
+  end subroutine init_dispatch
+
+  !> Whether any component may run other than as its CPU callback
+  logical function dispatch_active()
+    dispatch_active=size(gpu_list) > 0 .or. size(twin_list) > 0
+  end function dispatch_active
+
+  subroutine read_list(options_database, key, list)
+    type(hashmap_type), intent(inout) :: options_database
+    character(len=*), intent(in) :: key
+    character(len=STRING_LENGTH), dimension(:), allocatable, intent(inout) :: list
+    integer :: n, i
+
+    if (allocated(list)) deallocate(list)
+    n=0
+    if (options_has_key(options_database, key)) then
+      n=options_get_array_size(options_database, key)
+      if (n == 0 .and. .not. options_has_key(options_database, key//"a_size")) then
+        allocate(list(1))
+        list(1)=options_get_string(options_database, key)
+        if (len_trim(list(1)) == 0) then
+          deallocate(list); allocate(list(0))
+        end if
+        return
+      end if
+    end if
+    allocate(list(n))
+    do i=1, n
+      list(i)=options_get_string(options_database, key, i)
+    end do
+  end subroutine read_list
+
+  !> Registers a whole-field replacement for the timestep callback of the named component
+  subroutine register_whole_kernel(entry)
+    type(kernel_entry_type), intent(in) :: entry
+
+    if (nkernels == MAX_KERNELS) call log_master_log(LOG_ERROR, "Too many whole-field kernels")
+    nkernels=nkernels+1
+    kernels(nkernels)%name=entry%name
+    kernels(nkernels)%ptr => entry%ptr
+    call log_master_log(LOG_INFO, "Whole-field kernel registered for "//trim(entry%name))
+  end subroutine register_whole_kernel
+
+  !> Looks up the kernel of a component
+  logical function get_whole_kernel(name, entry)
+    character(len=*), intent(in) :: name
+    type(kernel_entry_type), intent(out) :: entry
+    integer :: i
+
+    get_whole_kernel=.false.
+    do i=1, nkernels
+      if (trim(kernels(i)%name) == trim(name)) then
+        entry%name=kernels(i)%name
+        entry%ptr => kernels(i)%ptr
+        get_whole_kernel=.true.
+        return
+      end if
+    end do
+  end function get_whole_kernel
+
+  !> How the named component runs: DISPATCH_CPU, DISPATCH_GPU or DISPATCH_TWIN
+  integer function dispatch_mode(name)
+    character(len=*), intent(in) :: name
+    type(kernel_entry_type) :: entry
+
+    dispatch_mode=DISPATCH_CPU
+    if (.not. dispatch_initialised) return
+    if (.not. get_whole_kernel(name, entry)) return
+    if (in_list(twin_list, name)) then
+      dispatch_mode=DISPATCH_TWIN
+    else if (in_list(gpu_list, name)) then
+      dispatch_mode=DISPATCH_GPU
+    end if
+  end function dispatch_mode
+
+  logical function in_list(list, name)
+    character(len=STRING_LENGTH), dimension(:), intent(in) :: list
+    character(len=*), intent(in) :: name
+    integer :: i
+
+    in_list=.false.
+    do i=1, size(list)
+      if (trim(list(i)) == "all" .or. trim(list(i)) == trim(name)) then
+        in_list=.true.
+        return
+      end if
+    end do
+  end function in_list
+end module gpu_dispatch_mod

@@ -5,7 +5,10 @@ module timestepper_mod
   use state_mod, only : model_state_type
   use grids_mod, only : X_INDEX, Y_INDEX
   use registry_mod, only : GROUP_TYPE_WHOLE, GROUP_TYPE_COLUMN, group_descriptor_type, get_ordered_groups, &
-       execute_timestep_callbacks
+       execute_timestep_callbacks, GROUP_TYPE_INTERCHANGE, get_group_timestep_callbacks
+  use gpu_dispatch_mod, only : kernel_entry_type, init_dispatch, dispatch_active, dispatch_mode, get_whole_kernel, &
+       DISPATCH_CPU, DISPATCH_GPU, DISPATCH_TWIN
+  use twin_mod, only : init_twin, twin_begin, twin_after_cpu, twin_after_gpu
   use optionsdatabase_mod, only : options_get_integer
   use registry_mod, only : is_component_enabled
 
@@ -16,6 +19,12 @@ module timestepper_mod
 #endif
 
   type(group_descriptor_type), dimension(:), allocatable :: group_descriptors !< Prefetched ordered group descriptors
+
+  !> Timestep callbacks of one group, cached at initialisation for per-component dispatch
+  type group_callbacks_type
+    type(kernel_entry_type), dimension(:), allocatable :: entries
+  end type group_callbacks_type
+  type(group_callbacks_type), dimension(:), allocatable :: group_callbacks
 
   integer :: radiation_interval
   logical :: socrates_enabled
@@ -29,7 +38,15 @@ contains
   subroutine init_timestepper(current_state)
     type(model_state_type), intent(inout) :: current_state
 
+    integer :: i
+
     call get_ordered_groups(group_descriptors)
+    call init_dispatch(current_state%options_database)
+    call init_twin(current_state%options_database)
+    allocate(group_callbacks(size(group_descriptors)))
+    do i=1, size(group_descriptors)
+      call get_group_timestep_callbacks(group_descriptors(i)%id, group_callbacks(i)%entries)
+    end do
     radiation_interval=options_get_integer(current_state%options_database, "rad_interval")
     socrates_enabled=is_component_enabled(current_state%options_database, "socrates_couple")
   end subroutine init_timestepper  
@@ -45,7 +62,11 @@ contains
     call handle_sampling(current_state)
 
     do i=1,size(group_descriptors)      
-      if (group_descriptors(i)%type == GROUP_TYPE_WHOLE) then
+      if (group_descriptors(i)%type == GROUP_TYPE_WHOLE .and. dispatch_active()) then
+        call timestep_dispatched(current_state, group_descriptors(i), group_callbacks(i)%entries)
+      else if (group_descriptors(i)%type == GROUP_TYPE_INTERCHANGE) then
+        call timestep_dispatched(current_state, group_descriptors(i), group_callbacks(i)%entries)
+      else if (group_descriptors(i)%type == GROUP_TYPE_WHOLE) then
         call timestep_whole(current_state, group_descriptors(i))
       else if (group_descriptors(i)%type == GROUP_TYPE_COLUMN) then
         call timestep_column(current_state, group_descriptors(i))
@@ -83,6 +104,66 @@ contains
       current_state%column_local_x = current_state%column_local_x + 1
     end do    
   end subroutine timestep_column
+
+  !> Runs the members of a group one at a time. An "interchange" group calls each member for every column (the
+  !! same column order as timestep_column) before the next member runs; an "entire" group calls each once. Each
+  !! member runs as its CPU callback, its registered whole-field kernel, or both as a twin (gpu_dispatch_mod).
+  !! @param current_state The current model state
+  !! @param group_descriptor Description of the group
+  !! @param entries The group's timestep callbacks in order
+  subroutine timestep_dispatched(current_state, group_descriptor, entries)
+    type(model_state_type), intent(inout) :: current_state
+    type(group_descriptor_type), intent(in) :: group_descriptor
+    type(kernel_entry_type), dimension(:), intent(in) :: entries
+
+    integer :: m
+    type(kernel_entry_type) :: kernel
+
+    do m=1, size(entries)
+      select case (dispatch_mode(entries(m)%name))
+      case (DISPATCH_GPU)
+        if (get_whole_kernel(entries(m)%name, kernel)) call kernel%ptr(current_state)
+      case (DISPATCH_TWIN)
+        if (get_whole_kernel(entries(m)%name, kernel)) then
+          call twin_begin(current_state)
+          call run_cpu_member(current_state, group_descriptor, entries(m))
+          call twin_after_cpu(current_state)
+          call kernel%ptr(current_state)
+          call twin_after_gpu(current_state, entries(m)%name)
+        end if
+      case default
+        call run_cpu_member(current_state, group_descriptor, entries(m))
+      end select
+    end do
+  end subroutine timestep_dispatched
+
+  !> Runs one member's CPU callback: once (entire group) or for every column (interchange group)
+  subroutine run_cpu_member(current_state, group_descriptor, entry)
+    type(model_state_type), intent(inout) :: current_state
+    type(group_descriptor_type), intent(in) :: group_descriptor
+    type(kernel_entry_type), intent(in) :: entry
+
+    if (group_descriptor%type /= GROUP_TYPE_INTERCHANGE) then
+      call entry%ptr(current_state)
+      return
+    end if
+    current_state%column_global_x=current_state%local_grid%start(X_INDEX) - current_state%local_grid%halo_size(X_INDEX)
+    current_state%column_local_x=1
+    do while (current_state%column_global_x .le. &
+         current_state%local_grid%end(X_INDEX)+current_state%local_grid%halo_size(X_INDEX))
+      current_state%column_global_y = current_state%local_grid%start(Y_INDEX) - current_state%local_grid%halo_size(Y_INDEX)
+      current_state%column_local_y=1
+      do while (current_state%column_global_y .le. &
+           current_state%local_grid%end(Y_INDEX)+current_state%local_grid%halo_size(Y_INDEX))
+        call update_state_sitation_flags(current_state)
+        call entry%ptr(current_state)
+        current_state%column_global_y = current_state%column_global_y + 1
+        current_state%column_local_y = current_state%column_local_y + 1
+      end do
+      current_state%column_global_x = current_state%column_global_x + 1
+      current_state%column_local_x = current_state%column_local_x + 1
+    end do
+  end subroutine run_cpu_member
 
   !> Executes a timestep for components in a group which are designed to be executed once per timestep
   !! @param current_state The current model state

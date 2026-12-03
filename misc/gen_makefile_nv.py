@@ -33,14 +33,20 @@ re_mod = re.compile(r"^\s*module\s+(\w+)\s*$", re.I)
 re_use = re.compile(r"^\s*use(?:\s+|\s*,)(?:,\s*(?:non_)?intrinsic\s*)?(?:::)?\s*(\w+)", re.I)
 re_inc = re.compile(r"^\s*#?\s*include\s+[\"\x27]([\w.]+)[\"\x27]", re.I)
 incs = {}
-for p in files:
-    uses[p] = set(); incs[p] = set()
+def lines_with_includes(p):
+    out = []
     for line in p.read_text(errors="replace").splitlines():
         m = re_inc.match(line)
         if m:
-            for d in (p.parent, src / "components", src / "testcases"):
+            for d in (p.parent, src, src / "components", src / "testcases"):
                 if (d / m.group(1)).exists():
-                    incs[p].add(d / m.group(1)); break
+                    incs[p].add(d / m.group(1))
+                    out += (d / m.group(1)).read_text(errors="replace").splitlines(); break
+        out.append(line)
+    return out
+for p in files:
+    uses[p] = set(); incs[p] = set()
+    for line in lines_with_includes(p):
         line = line.split("!")[0]
         m = re_mod.match(line)
         if m and m.group(1).lower() != "procedure":
