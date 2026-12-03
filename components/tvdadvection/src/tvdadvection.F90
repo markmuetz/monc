@@ -54,6 +54,7 @@ module tvdadvection_mod
   integer :: iqv=0, iql=0, iqr=0, iqi=0, iqs=0, iqg=0
 
   public tvdadvection_get_descriptor
+  public advect_flow, advect_th, advect_q, advect_tracer ! read by gpu_dyn
 
 contains
 

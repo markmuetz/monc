@@ -19,6 +19,7 @@ contains
   !! @param pressure The pressure
   !! @returns The mixing ratio
   real(kind=DEFAULT_PRECISION) function qsaturation(temperature, pressure)
+    !$acc routine seq
     real(kind=DEFAULT_PRECISION), intent(in) :: temperature, pressure
 
     qsaturation = qsa1/(pressure*exp(qsa2*(temperature - tk0c)/(temperature - qsa3)) - qsa4)
@@ -30,6 +31,7 @@ contains
   !! @param temperature The temperature  
   !! @returns The mixing ratio
   real(kind=DEFAULT_PRECISION) function dqwsatdt(saturation_mixing_ratio, temperature)
+    !$acc routine seq
     real(kind=DEFAULT_PRECISION), intent(in) :: saturation_mixing_ratio, temperature
     
     dqwsatdt = -qsa2*(tk0c-qsa3)*(1.0_DEFAULT_PRECISION+qsa4*saturation_mixing_ratio/qsa1)*&

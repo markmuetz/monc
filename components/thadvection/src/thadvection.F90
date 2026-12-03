@@ -29,6 +29,8 @@ implicit none
   logical :: l_tend_pr_tot_th, l_tend_pr_tot_tabs
 
   public thadvection_get_descriptor
+  public l_advect_mean_baroclinicity, fcoriol_over_G, rate_change_geostrophic_wind_x, rate_change_geostrophic_wind_y, &
+       multiplicative_factor_x, multiplicative_factor_y ! read by gpu_dyn
 contains
 
   !> Provides a description of this component for the core to register

@@ -40,6 +40,7 @@ module diffusion_mod
   integer :: iqv=0, iql=0, iqr=0, iqi=0, iqs=0, iqg=0
 
   public diffusion_get_descriptor
+  public perform_local_data_copy_for_diff, copy_halo_buffer_to_diff, copy_halo_buffer_to_diff_corners ! read by gpu_dyn
 
 contains
 

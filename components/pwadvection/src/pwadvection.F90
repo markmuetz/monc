@@ -41,6 +41,7 @@ implicit none
   integer :: iqv=0, iql=0, iqr=0, iqi=0, iqs=0, iqg=0
 
  public pwadvection_get_descriptor
+ public advect_flow, advect_th, advect_q, l_toplevel ! read by gpu_dyn
 contains
 
   !> Provides a description of this component for the core to register

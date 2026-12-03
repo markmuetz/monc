@@ -35,7 +35,7 @@ implicit none
                tend_pr_tot_th,  tend_pr_tot_qv,  tend_pr_tot_ql,  tend_pr_tot_tabs
   logical :: l_tend_pr_tot_th,l_tend_pr_tot_qv,l_tend_pr_tot_ql,l_tend_pr_tot_tabs
 
-  public simplecloud_get_descriptor
+  public simplecloud_get_descriptor, iqv, iql, k_cloudmax ! module data read by gpu_dyn
 
 contains
 

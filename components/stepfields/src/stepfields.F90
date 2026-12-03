@@ -45,7 +45,7 @@ module stepfields_mod
   ! q indices
   integer :: iqv=0, iql=0, iqr=0, iqi=0, iqs=0, iqg=0
 
-  public stepfields_get_descriptor
+  public stepfields_get_descriptor, cfl_is_enabled, l_nonconservative_positive_q ! read by gpu_dyn
 
 contains
 

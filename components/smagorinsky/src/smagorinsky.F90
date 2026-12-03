@@ -24,6 +24,9 @@ module smagorinsky_mod
 
   public smagorinsky_get_descriptor, calculate_half_squared_strain_rate, &
          calculate_richardson_number, calculate_thermal_dissipation_rate
+  ! read by gpu_dyn
+  public eps, repsh, thcona, thconb, thconap1, suba, subb, subc, subg, subh, ric, ricinv, copy_diff_to_halo_buffer, &
+       copy_diff_corners_to_halo_buffer, copy_vis_to_halo_buffer, copy_vis_corners_to_halo_buffer
 
   integer :: iqv, iql ! index for water vapour and liquid
 

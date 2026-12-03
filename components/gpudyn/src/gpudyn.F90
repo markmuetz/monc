@@ -6,6 +6,16 @@ module gpudyn_mod
   use state_mod, only : model_state_type
   use gpu_dispatch_mod, only : kernel_entry_type, register_whole_kernel
   use gpu_swapsmooth_mod, only : gpu_swapsmooth_timestep
+  use gpu_pointwise_mod, only : gpu_clearsourceterms_timestep, gpu_buoyancy_timestep, gpu_coriolis_timestep, &
+       gpu_damping_timestep, gpu_pstep_timestep, gpu_stepfields_timestep
+  use gpu_physics_mod, only : gpu_forcing_timestep, gpu_simplecloud_timestep
+  use gpu_misc_mod, only : gpu_lowbc_timestep, gpu_diverr_timestep, gpu_meanprofiles_timestep, &
+       gpu_thadvection_timestep
+  use gpu_lowerbc_mod, only : gpu_lowerbc_timestep
+  use gpu_smagorinsky_mod, only : gpu_smagorinsky_timestep
+  use gpu_viscdiff_mod, only : gpu_viscosity_timestep, gpu_diffusion_timestep
+  use gpu_pwadvection_mod, only : gpu_pwadvection_timestep
+  use gpu_tvdadvection_mod, only : gpu_tvdadvection_timestep
   implicit none
 
 #ifndef TEST_MODE
@@ -27,6 +37,24 @@ contains
 
     call select_device(current_state)
     e%name="swap_smooth"; e%ptr => gpu_swapsmooth_timestep; call register_whole_kernel(e)
+    e%name="clearsourceterms"; e%ptr => gpu_clearsourceterms_timestep; call register_whole_kernel(e)
+    e%name="buoyancy"; e%ptr => gpu_buoyancy_timestep; call register_whole_kernel(e)
+    e%name="coriolis"; e%ptr => gpu_coriolis_timestep; call register_whole_kernel(e)
+    e%name="damping"; e%ptr => gpu_damping_timestep; call register_whole_kernel(e)
+    e%name="pstep"; e%ptr => gpu_pstep_timestep; call register_whole_kernel(e)
+    e%name="stepfields"; e%ptr => gpu_stepfields_timestep; call register_whole_kernel(e)
+    e%name="forcing"; e%ptr => gpu_forcing_timestep; call register_whole_kernel(e)
+    e%name="simplecloud"; e%ptr => gpu_simplecloud_timestep; call register_whole_kernel(e)
+    e%name="set_consistent_lowbc"; e%ptr => gpu_lowbc_timestep; call register_whole_kernel(e)
+    e%name="diverr"; e%ptr => gpu_diverr_timestep; call register_whole_kernel(e)
+    e%name="mean_profiles"; e%ptr => gpu_meanprofiles_timestep; call register_whole_kernel(e)
+    e%name="lower_bc"; e%ptr => gpu_lowerbc_timestep; call register_whole_kernel(e)
+    e%name="smagorinsky"; e%ptr => gpu_smagorinsky_timestep; call register_whole_kernel(e)
+    e%name="viscosity"; e%ptr => gpu_viscosity_timestep; call register_whole_kernel(e)
+    e%name="diffusion"; e%ptr => gpu_diffusion_timestep; call register_whole_kernel(e)
+    e%name="th_advection"; e%ptr => gpu_thadvection_timestep; call register_whole_kernel(e)
+    e%name="pw_advection"; e%ptr => gpu_pwadvection_timestep; call register_whole_kernel(e)
+    e%name="tvd_advection"; e%ptr => gpu_tvdadvection_timestep; call register_whole_kernel(e)
   end subroutine initialisation_callback
 
   !> One GPU per MONC rank: device = node-local rank mod number of devices (CM1 pattern)

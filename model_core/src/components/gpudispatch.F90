@@ -11,7 +11,7 @@ module gpu_dispatch_mod
   use datadefn_mod, only : STRING_LENGTH
   use monc_component_mod, only : component_timestep
   use collections_mod, only : hashmap_type
-  use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_array_size
+  use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_array_size, options_get_integer
   use logging_mod, only : LOG_INFO, LOG_ERROR, log_master_log
   implicit none
 
@@ -32,6 +32,7 @@ module gpu_dispatch_mod
   integer, save :: nkernels=0
   character(len=STRING_LENGTH), dimension(:), allocatable, save :: gpu_list, twin_list
   logical, save :: dispatch_initialised=.false.
+  integer, save :: twin_start_step=0, twin_every=1
 
   public register_whole_kernel, get_whole_kernel, dispatch_mode, init_dispatch, dispatch_active
 contains
@@ -42,6 +43,9 @@ contains
 
     call read_list(options_database, "gpu_components", gpu_list)
     call read_list(options_database, "twin_components", twin_list)
+    if (options_has_key(options_database, "twin_start_step")) &
+         twin_start_step=options_get_integer(options_database, "twin_start_step")
+    if (options_has_key(options_database, "twin_every")) twin_every=options_get_integer(options_database, "twin_every")
     dispatch_initialised=.true.
   end subroutine init_dispatch
 
@@ -57,22 +61,21 @@ contains
     integer :: n, i
 
     if (allocated(list)) deallocate(list)
-    n=0
-    if (options_has_key(options_database, key)) then
+    if (options_has_key(options_database, key//"a_size")) then
       n=options_get_array_size(options_database, key)
-      if (n == 0 .and. .not. options_has_key(options_database, key//"a_size")) then
-        allocate(list(1))
-        list(1)=options_get_string(options_database, key)
-        if (len_trim(list(1)) == 0) then
-          deallocate(list); allocate(list(0))
-        end if
-        return
+      allocate(list(n))
+      do i=1, n
+        list(i)=options_get_string(options_database, key, i)
+      end do
+    else if (options_has_key(options_database, key)) then
+      allocate(list(1))
+      list(1)=options_get_string(options_database, key)
+      if (len_trim(list(1)) == 0) then
+        deallocate(list); allocate(list(0))
       end if
+    else
+      allocate(list(0))
     end if
-    allocate(list(n))
-    do i=1, n
-      list(i)=options_get_string(options_database, key, i)
-    end do
   end subroutine read_list
 
   !> Registers a whole-field replacement for the timestep callback of the named component
@@ -103,16 +106,18 @@ contains
     end do
   end function get_whole_kernel
 
-  !> How the named component runs: DISPATCH_CPU, DISPATCH_GPU or DISPATCH_TWIN
-  integer function dispatch_mode(name)
+  !> How the named component runs: DISPATCH_CPU, DISPATCH_GPU or DISPATCH_TWIN. Twin components run as twins
+  !! only from twin_start_step and every twin_every steps; on other steps as their CPU callback.
+  integer function dispatch_mode(name, timestep)
     character(len=*), intent(in) :: name
+    integer, intent(in) :: timestep
     type(kernel_entry_type) :: entry
 
     dispatch_mode=DISPATCH_CPU
     if (.not. dispatch_initialised) return
     if (.not. get_whole_kernel(name, entry)) return
     if (in_list(twin_list, name)) then
-      dispatch_mode=DISPATCH_TWIN
+      if (timestep >= twin_start_step .and. mod(timestep, max(twin_every, 1)) == 0) dispatch_mode=DISPATCH_TWIN
     else if (in_list(gpu_list, name)) then
       dispatch_mode=DISPATCH_GPU
     end if

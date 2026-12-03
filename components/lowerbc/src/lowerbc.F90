@@ -37,6 +37,9 @@ module lowerbc_mod
 
   public lowerbc_get_descriptor
   public mostbc
+  ! read by gpu_dyn
+  public iqv, viscous_courant_coefficient, max_diff_or_visc, register_async_wrapping_recv_requests, &
+       complete_async_wrapping
 contains
 
   !> Descriptor of this component for registration

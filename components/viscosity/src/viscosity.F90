@@ -33,6 +33,7 @@ module viscosity_mod
   logical :: l_tend_pr_tot_u, l_tend_pr_tot_v, l_tend_pr_tot_w
 
   public viscosity_get_descriptor
+  public perform_local_data_copy_for_vis, copy_halo_buffer_to_vis, copy_halo_buffer_to_vis_corners ! read by gpu_dyn
 
 contains
 

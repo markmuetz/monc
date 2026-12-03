@@ -125,6 +125,10 @@ module forcing_mod
                                                           ! be converted to theta (potential temerature).
 
   public forcing_get_descriptor
+  ! read by gpu_dyn
+  public TENDENCY, l_subs_pl_theta, l_subs_pl_q, l_subs_local_theta, l_subs_local_q, l_constant_forcing_theta, &
+       l_constant_forcing_q, l_constant_forcing_u, l_constant_forcing_v, constant_forcing_type_theta, &
+       constant_forcing_type_q, use_time_varying_subsidence, use_time_varying_theta, use_time_varying_q
 
 contains
 

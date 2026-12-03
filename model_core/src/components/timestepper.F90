@@ -120,7 +120,7 @@ contains
     type(kernel_entry_type) :: kernel
 
     do m=1, size(entries)
-      select case (dispatch_mode(entries(m)%name))
+      select case (dispatch_mode(entries(m)%name, current_state%timestep))
       case (DISPATCH_GPU)
         if (get_whole_kernel(entries(m)%name, kernel)) call kernel%ptr(current_state)
       case (DISPATCH_TWIN)
