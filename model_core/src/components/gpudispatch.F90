@@ -107,7 +107,8 @@ contains
   end function get_whole_kernel
 
   !> How the named component runs: DISPATCH_CPU, DISPATCH_GPU or DISPATCH_TWIN. Twin components run as twins
-  !! only from twin_start_step and every twin_every steps; on other steps as their CPU callback.
+  !! only from twin_start_step and every twin_every steps; on other steps as GPU kernels if also in gpu_components,
+  !! else as their CPU callback.
   integer function dispatch_mode(name, timestep)
     character(len=*), intent(in) :: name
     integer, intent(in) :: timestep
@@ -116,8 +117,8 @@ contains
     dispatch_mode=DISPATCH_CPU
     if (.not. dispatch_initialised) return
     if (.not. get_whole_kernel(name, entry)) return
-    if (in_list(twin_list, name)) then
-      if (timestep >= twin_start_step .and. mod(timestep, max(twin_every, 1)) == 0) dispatch_mode=DISPATCH_TWIN
+    if (in_list(twin_list, name) .and. timestep >= twin_start_step .and. mod(timestep, max(twin_every, 1)) == 0) then
+      dispatch_mode=DISPATCH_TWIN
     else if (in_list(gpu_list, name)) then
       dispatch_mode=DISPATCH_GPU
     end if
