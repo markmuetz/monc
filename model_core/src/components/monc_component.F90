@@ -33,51 +33,10 @@ module monc_component_mod
        logical :: enabled=.false.
     end type component_field_information_type
 
-  type, public :: pointer_wrapper_value_type
-    procedure(component_get_field_value), nopass, pointer :: ptr
-  end type pointer_wrapper_value_type
-  
-  type, public :: pointer_wrapper_info_type
-    procedure(component_get_field_information), nopass, pointer :: ptr
-  end type pointer_wrapper_info_type
-  
- type, public :: pointer_wrapper_init_type
-   procedure(component_initialisation), nopass, pointer :: ptr
- end type pointer_wrapper_init_type
-  
- type, public :: pointer_wrapper_timestep_type
-   procedure(component_timestep), nopass, pointer :: ptr
- end type pointer_wrapper_timestep_type
-  
- type, public :: pointer_wrapper_finalisation_type
-   procedure(component_finalisation), nopass, pointer :: ptr
- end type pointer_wrapper_finalisation_type
-
-    !> Description of a component
-    !!
-    !! Provided to the registry to register a component. It is also used by the registry to store information
-    !! about components. Each component should initialise the name, version and appropriate procedure pointers
-    !! that their component implements. Leave any other procedure pointers null as this indicated not to install
-    !! a call back hook for that specific stage.
-    type, public :: component_descriptor_type
-      procedure(component_initialisation), nopass, pointer :: initialisation => null()  !< Initialisation callback pointer
-      procedure(component_timestep), nopass, pointer :: timestep => null()              !< Timestep callback pointer
-      procedure(component_finalisation), nopass, pointer :: finalisation => null()      !< Finalisation callback pointer      
-      procedure(component_get_field_value), nopass, pointer :: field_value_retrieval => null()
-      procedure(component_get_field_information), nopass, pointer :: field_information_retrieval => null()
-      character(len=STRING_LENGTH), dimension(:), pointer :: published_fields => null()
-      character(len=STRING_LENGTH) :: name !< Component name
-      real(kind=DEFAULT_PRECISION) :: version !< Component version number
-    end type component_descriptor_type
-
     !> Interface defining the signature of each callback hook that a component may specify.
     !!
     !! Each hook accepts the current model state (which may be modified.)
-    abstract interface
-      function component_get_description()
-        import :: component_descriptor_type
-        type(component_descriptor_type) :: component_get_description
-      end function component_get_description
+    abstract interface ! before the types that use these interfaces (nvfortran)
       !> Component initialisation callback hook signature
       !! @param simulationState The current model state which may be modified.
       subroutine component_initialisation(current_state)
@@ -115,6 +74,50 @@ module monc_component_mod
         character(len=*), intent(in) :: name
         type(component_field_value_type), intent(out) :: field_value
       end subroutine component_get_field_value      
+    end interface
+
+  type, public :: pointer_wrapper_value_type
+    procedure(component_get_field_value), nopass, pointer :: ptr
+  end type pointer_wrapper_value_type
+  
+  type, public :: pointer_wrapper_info_type
+    procedure(component_get_field_information), nopass, pointer :: ptr
+  end type pointer_wrapper_info_type
+  
+ type, public :: pointer_wrapper_init_type
+   procedure(component_initialisation), nopass, pointer :: ptr
+ end type pointer_wrapper_init_type
+  
+ type, public :: pointer_wrapper_timestep_type
+   procedure(component_timestep), nopass, pointer :: ptr
+ end type pointer_wrapper_timestep_type
+  
+ type, public :: pointer_wrapper_finalisation_type
+   procedure(component_finalisation), nopass, pointer :: ptr
+ end type pointer_wrapper_finalisation_type
+
+    !> Description of a component
+    !!
+    !! Provided to the registry to register a component. It is also used by the registry to store information
+    !! about components. Each component should initialise the name, version and appropriate procedure pointers
+    !! that their component implements. Leave any other procedure pointers null as this indicated not to install
+    !! a call back hook for that specific stage.
+    type, public :: component_descriptor_type
+      procedure(component_initialisation), nopass, pointer :: initialisation => null()  !< Initialisation callback pointer
+      procedure(component_timestep), nopass, pointer :: timestep => null()              !< Timestep callback pointer
+      procedure(component_finalisation), nopass, pointer :: finalisation => null()      !< Finalisation callback pointer      
+      procedure(component_get_field_value), nopass, pointer :: field_value_retrieval => null()
+      procedure(component_get_field_information), nopass, pointer :: field_information_retrieval => null()
+      character(len=STRING_LENGTH), dimension(:), pointer :: published_fields => null()
+      character(len=STRING_LENGTH) :: name !< Component name
+      real(kind=DEFAULT_PRECISION) :: version !< Component version number
+    end type component_descriptor_type
+
+    abstract interface
+      function component_get_description()
+        import :: component_descriptor_type
+        type(component_descriptor_type) :: component_get_description
+      end function component_get_description
     end interface
 
     public COMPONENT_SCALAR_FIELD_TYPE, COMPONENT_ARRAY_FIELD_TYPE, COMPONENT_INTEGER_DATA_TYPE, COMPONENT_DOUBLE_DATA_TYPE, &
