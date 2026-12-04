@@ -6,7 +6,7 @@
 module gpu_ultimateflux_mod
   use prognostics_mod, only : prognostic_field_type
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   implicit none
 
 #ifndef TEST_MODE
@@ -27,7 +27,7 @@ contains
 
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, kdof, kmin, kmax
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     integer, dimension(3), intent(in) :: local_domain_end_index, local_grid_size
     integer, dimension(3), intent(in) :: parallel_my_coords, parallel_dim_sizes
@@ -62,7 +62,10 @@ contains
 
     integer, intent(in) :: kdof, y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, kmin, kmax
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: w
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
@@ -84,7 +87,10 @@ contains
 
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, kdof, kmin, kmax
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: w
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz
@@ -167,7 +173,10 @@ contains
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, kdof, kmin, kmax, tester
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: w
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz
     real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_y
@@ -230,7 +239,10 @@ contains
     integer, intent(in) :: kdof, y_flow_index, x_flow_index, y_scalar_index, x_scalar_index
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: w
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
     real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
@@ -294,7 +306,10 @@ contains
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, kdof
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: w
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
     real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
 
@@ -394,7 +409,10 @@ contains
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, kdof
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: u, w, v, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: w
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
     real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
@@ -500,7 +518,7 @@ contains
     integer, intent(in) :: k
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: dzn, rdzn
     real(kind=DEFAULT_PRECISION), intent(in) :: dt, sum_cfl_out, rdc, fdels, fd, fc, fu, rdu, fgt1, fgt2
-    real(kind=DEFAULT_PRECISION), intent(in) :: data_value
+    real(kind=FIELD_PRECISION), intent(in) :: data_value
 
     real(kind=DEFAULT_PRECISION) :: dd, rdd, cflmod, hrcfl, hcfl, cflcoef, rfdels, ffs, fnfs, fncs, fnrefs, ftemp
 
@@ -524,7 +542,7 @@ contains
     !$omp declare target
 
     real(kind=DEFAULT_PRECISION), intent(in) :: sum_cfl_out, fdels, fd, fc, fu, fgt1, fgt2, cx, dt, fcurvs
-    real(kind=DEFAULT_PRECISION), intent(in) :: data_value
+    real(kind=FIELD_PRECISION), intent(in) :: data_value
 
     real(kind=DEFAULT_PRECISION) :: cflmod, hrcfl, hcfl, cflcoef, rfdels, ffs, fnfs, fncs, fnrefs, ftemp
 
@@ -546,7 +564,7 @@ contains
     !$omp declare target
 
     real(kind=DEFAULT_PRECISION), intent(in) :: dt, sum_cfl_out, fdels, fd, fc, fu, fgt1, fgt2, cy, fcurvs
-    real(kind=DEFAULT_PRECISION), intent(in) :: data_value
+    real(kind=FIELD_PRECISION), intent(in) :: data_value
 
     real(kind=DEFAULT_PRECISION) :: cflmod, hrcfl, hcfl, cflcoef, rfdels, ffs, fnfs, fncs, fnrefs, ftemp
 
@@ -569,8 +587,11 @@ contains
     !$omp declare target
 
     integer, intent(in) :: k
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: flow_field, advection_field_one, advection_field_two, &
-         advection_field_three, advection_field_four
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_four
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_three
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_one
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: flow_field
     real(kind=DEFAULT_PRECISION), intent(out) :: advneg, advpos, fc, fcurvs, fd, fdels, fu
 
     real(kind=DEFAULT_PRECISION) :: sign_modified
@@ -591,7 +612,8 @@ contains
     !$omp declare target
 
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, k
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: flow_field, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: flow_field
     integer, intent(out) :: jofset, jperiod
     real(kind=DEFAULT_PRECISION), intent(out) :: advneg, advpos, fc, fcurvs, fd, fdels, fu
 
@@ -617,7 +639,8 @@ contains
     !$omp declare target
 
     integer, intent(in) :: y_flow_index, x_flow_index, y_scalar_index, x_scalar_index, k
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: flow_field, zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: flow_field
     integer, intent(out) :: kofset
     real(kind=DEFAULT_PRECISION), intent(out) :: advneg, advpos, fc, fcurvs, fd, fdels, fu
 
@@ -641,8 +664,10 @@ contains
 
     integer, intent(in) :: k, kdof, kp0, kp1
     real(kind=DEFAULT_PRECISION), intent(in) :: dt, advneg, advpos
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: column_one, column_two, source_column_one
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:), optional :: source_column_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: source_column_one
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_one
+    real(kind=FIELD_PRECISION), intent(in), dimension(:), optional :: source_column_two
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz
 
     integer :: ksu, ksl, kposwf
@@ -664,8 +689,11 @@ contains
 
     integer, intent(in) :: k, kpv
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, dt, fc
-    real(kind=DEFAULT_PRECISION), intent(in) :: source_value_one, source_value_two
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: column_one, column_two, column_three, column_four
+    real(kind=FIELD_PRECISION), intent(in) :: source_value_one, source_value_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_four
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_three
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_one
 
     real(kind=DEFAULT_PRECISION) :: specific_face, posuf
 
@@ -686,8 +714,10 @@ contains
     integer, intent(in), optional :: koffset_one, koffset_two
     real(kind=DEFAULT_PRECISION), intent(in), optional :: multiplication_factor_one, multiplication_factor_two
     real(kind=DEFAULT_PRECISION), intent(in) :: cy, dt, fc
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: data, term_data_one
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in), optional :: term_data_two, data_two
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: term_data_one
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in), optional :: data_two
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in), optional :: term_data_two
 
     real(kind=DEFAULT_PRECISION) :: specific_face, calc_term_one, calc_term_two
     integer :: jsu, k_index

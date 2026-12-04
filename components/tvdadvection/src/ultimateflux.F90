@@ -7,7 +7,7 @@ module ultimateflux_mod
   use prognostics_mod, only : prognostic_field_type
   use grids_mod, only : local_grid_type, grid_configuration_type, X_INDEX, Y_INDEX, Z_INDEX
   use state_mod, only : parallel_state_type
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   implicit none
 
 #ifndef TEST_MODE
@@ -527,7 +527,7 @@ contains
     integer, intent(in) :: k
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: dzn, rdzn
     real(kind=DEFAULT_PRECISION), intent(in) :: dt, sum_cfl_out, rdc, fdels, fd, fc, fu, rdu, fgt1, fgt2
-    real(kind=DEFAULT_PRECISION), intent(in) :: data_value
+    real(kind=FIELD_PRECISION), intent(in) :: data_value
 
     real(kind=DEFAULT_PRECISION) :: dd,&         !< Downwind grid spacing
          rdd,&        !< Downwinded 1/grid size
@@ -559,7 +559,7 @@ contains
 
   real(kind=DEFAULT_PRECISION) function calculate_flux_in_x(data_value, dt, sum_cfl_out, fdels, fd, fc, fu, fgt1, fgt2, cx, fcurvs)
     real(kind=DEFAULT_PRECISION), intent(in) :: sum_cfl_out, fdels, fd, fc, fu, fgt1, fgt2, cx, dt, fcurvs
-    real(kind=DEFAULT_PRECISION), intent(in) :: data_value
+    real(kind=FIELD_PRECISION), intent(in) :: data_value
 
     real(kind=DEFAULT_PRECISION) :: cflmod,&     !< Absolute value of face CFL number
          hrcfl,&      !< 1/SUM_CFL_OUT
@@ -587,7 +587,7 @@ contains
 
   real(kind=DEFAULT_PRECISION) function calculate_flux_in_y(data_value, dt, sum_cfl_out, fdels, fd, fc, fu, fgt1, fgt2, cy, fcurvs)
     real(kind=DEFAULT_PRECISION), intent(in) :: dt, sum_cfl_out, fdels, fd, fc, fu, fgt1, fgt2, cy, fcurvs
-    real(kind=DEFAULT_PRECISION), intent(in) :: data_value
+    real(kind=FIELD_PRECISION), intent(in) :: data_value
 
     real(kind=DEFAULT_PRECISION) :: cflmod,&     !< Absolute value of face CFL number
          hrcfl,&      !< 1/SUM_CFL_OUT
@@ -616,8 +616,11 @@ contains
   subroutine calculate_stencil_for_u(k, advneg, advpos, fc, fcurvs, fd, fdels, fu, &
        flow_field, advection_field_one, advection_field_two, advection_field_three, advection_field_four)
     integer, intent(in) :: k
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: flow_field, advection_field_one, advection_field_two, &
-         advection_field_three, advection_field_four
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_four
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_three
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: advection_field_one
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: flow_field
     real(kind=DEFAULT_PRECISION), intent(out) :: advneg, advpos, fc, fcurvs, fd, fdels, fu
 
     real(kind=DEFAULT_PRECISION) :: sign_modified !< 0.5*sign of u, v or w
@@ -679,8 +682,10 @@ contains
        advpos, kdof, kp0, kp1, source_column_one, source_column_two, rdz)
     integer, intent(in) :: k, kdof, kp0, kp1
     real(kind=DEFAULT_PRECISION), intent(in) :: dt, advneg, advpos
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: column_one, column_two, source_column_one
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:), optional :: source_column_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: source_column_one
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_one
+    real(kind=FIELD_PRECISION), intent(in), dimension(:), optional :: source_column_two
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz
 
     integer :: ksu, ksl, kposwf
@@ -699,8 +704,11 @@ contains
        cx, dt, fc, source_value_one, source_value_two, kpv)
     integer, intent(in) :: k, kpv
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, dt, fc
-    real(kind=DEFAULT_PRECISION), intent(in) :: source_value_one, source_value_two
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: column_one, column_two, column_three, column_four
+    real(kind=FIELD_PRECISION), intent(in) :: source_value_one, source_value_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_four
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_three
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_two
+    real(kind=FIELD_PRECISION), intent(in), dimension(:) :: column_one
 
     real(kind=DEFAULT_PRECISION) :: specific_face, posuf
 

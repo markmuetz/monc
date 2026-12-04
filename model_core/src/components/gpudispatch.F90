@@ -7,6 +7,10 @@
 !!   twin_components = list (or "all"): run the CPU callback and the kernel on the same input state and compare
 !!                     (see twin_mod); twin_keep=cpu|gpu chooses which result continues (default cpu)
 !! Components with no registered kernel always run their CPU callback.
+!!   sample_only_components = list: diagnostics components that are skipped on steps that are not diagnostic
+!!                     sample steps when only_compute_on_sample_timestep=.true. (several, e.g. profile_diagnostics,
+!!                     do not check the flag themselves and would otherwise read the fields on the host every step).
+!!                     Default: the diagnostics components below; "none" for an empty list.
 module gpu_dispatch_mod
   use datadefn_mod, only : STRING_LENGTH
   use monc_component_mod, only : component_timestep
@@ -30,11 +34,15 @@ module gpu_dispatch_mod
 
   type(kernel_entry_type), save :: kernels(MAX_KERNELS)
   integer, save :: nkernels=0
-  character(len=STRING_LENGTH), dimension(:), allocatable, save :: gpu_list, twin_list
+  character(len=STRING_LENGTH), dimension(:), allocatable, save :: gpu_list, twin_list, sample_only_list
+  character(len=*), parameter :: DEFAULT_SAMPLE_ONLY = "profile_diagnostics scalar_diagnostics " // &
+       "subgrid_profile_diagnostics flux_budget diagnostics_3d conditional_diagnostics_column " // &
+       "conditional_diagnostics_whole casim_profile_dgs pdf_analysis"
+
   logical, save :: dispatch_initialised=.false.
   integer, save :: twin_start_step=0, twin_every=1
 
-  public register_whole_kernel, get_whole_kernel, dispatch_mode, init_dispatch, dispatch_active
+  public register_whole_kernel, get_whole_kernel, dispatch_mode, init_dispatch, dispatch_active, is_sample_only
 contains
 
   !> Reads gpu_components and twin_components from the options database
@@ -43,6 +51,11 @@ contains
 
     call read_list(options_database, "gpu_components", gpu_list)
     call read_list(options_database, "twin_components", twin_list)
+    if (options_has_key(options_database, "sample_only_components")) then
+      call read_list(options_database, "sample_only_components", sample_only_list)
+    else
+      call split_words(DEFAULT_SAMPLE_ONLY, sample_only_list)
+    end if
     if (options_has_key(options_database, "twin_start_step")) &
          twin_start_step=options_get_integer(options_database, "twin_start_step")
     if (options_has_key(options_database, "twin_every")) twin_every=options_get_integer(options_database, "twin_every")
@@ -123,6 +136,39 @@ contains
       dispatch_mode=DISPATCH_GPU
     end if
   end function dispatch_mode
+
+  !> Whether the named component only needs to run on diagnostic sample steps
+  logical function is_sample_only(name)
+    character(len=*), intent(in) :: name
+    integer :: i
+    is_sample_only=.false.
+    if (.not. allocated(sample_only_list)) return
+    do i=1, size(sample_only_list)
+      if (trim(sample_only_list(i)) == trim(name)) then
+        is_sample_only=.true.
+        return
+      end if
+    end do
+  end function is_sample_only
+
+  subroutine split_words(s, list)
+    character(len=*), intent(in) :: s
+    character(len=STRING_LENGTH), dimension(:), allocatable, intent(inout) :: list
+    integer :: i, n, j0
+    character(len=STRING_LENGTH) :: words(32)
+    n=0; j0=0
+    do i=1, len(s)+1
+      if (i > len(s)) then
+        if (j0 > 0) then; n=n+1; words(n)=s(j0:i-1); end if
+      else if (s(i:i) == " ") then
+        if (j0 > 0) then; n=n+1; words(n)=s(j0:i-1); j0=0; end if
+      else if (j0 == 0) then
+        j0=i
+      end if
+    end do
+    if (allocated(list)) deallocate(list)
+    allocate(list(n)); list=words(1:n)
+  end subroutine split_words
 
   logical function in_list(list, name)
     character(len=STRING_LENGTH), dimension(:), intent(in) :: list

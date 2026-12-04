@@ -7,9 +7,12 @@ module timestepper_mod
   use registry_mod, only : GROUP_TYPE_WHOLE, GROUP_TYPE_COLUMN, group_descriptor_type, get_ordered_groups, &
        execute_timestep_callbacks, GROUP_TYPE_INTERCHANGE, get_group_timestep_callbacks
   use gpu_dispatch_mod, only : kernel_entry_type, init_dispatch, dispatch_active, dispatch_mode, get_whole_kernel, &
-       DISPATCH_CPU, DISPATCH_GPU, DISPATCH_TWIN
+       is_sample_only, DISPATCH_CPU, DISPATCH_GPU, DISPATCH_TWIN
+  use diag_async_mod, only : diag_async_add, diag_async_launch
   use twin_mod, only : init_twin, twin_begin, twin_after_cpu, twin_after_gpu
-  use optionsdatabase_mod, only : options_get_integer
+  use optionsdatabase_mod, only : options_get_integer, options_has_key, options_get_logical
+  use datadefn_mod, only : STRING_LENGTH
+  use mpi, only : MPI_COMM_WORLD, mpi_wtime
   use registry_mod, only : is_component_enabled
 
   implicit none
@@ -27,6 +30,12 @@ module timestepper_mod
   type(group_callbacks_type), dimension(:), allocatable :: group_callbacks
 
   integer :: radiation_interval
+  ! component_timing=.true.: wall time per component (dispatched groups), printed at the end by rank 0
+  logical :: timing_on=.false., diag_async=.false.
+  integer, parameter :: MAX_TIMED=128
+  integer :: ntimed=0
+  character(len=STRING_LENGTH) :: timed_names(MAX_TIMED)
+  double precision :: timed_secs(MAX_TIMED)=0.0d0
   logical :: socrates_enabled
 
   public init_timestepper, timestep, finalise_timestepper
@@ -49,6 +58,10 @@ contains
     end do
     radiation_interval=options_get_integer(current_state%options_database, "rad_interval")
     socrates_enabled=is_component_enabled(current_state%options_database, "socrates_couple")
+    if (options_has_key(current_state%options_database, "diag_async")) &
+         diag_async=options_get_logical(current_state%options_database, "diag_async")
+    if (options_has_key(current_state%options_database, "component_timing")) &
+         timing_on=options_get_logical(current_state%options_database, "component_timing")
   end subroutine init_timestepper  
 
   !> Performs a timestep, which is comprised of executing each group of components in the order that they have been configured
@@ -62,7 +75,7 @@ contains
     call handle_sampling(current_state)
 
     do i=1,size(group_descriptors)      
-      if (group_descriptors(i)%type == GROUP_TYPE_WHOLE .and. dispatch_active()) then
+      if (group_descriptors(i)%type == GROUP_TYPE_WHOLE .and. (dispatch_active() .or. timing_on)) then
         call timestep_dispatched(current_state, group_descriptors(i), group_callbacks(i)%entries)
       else if (group_descriptors(i)%type == GROUP_TYPE_INTERCHANGE) then
         call timestep_dispatched(current_state, group_descriptors(i), group_callbacks(i)%entries)
@@ -76,6 +89,20 @@ contains
 
   !> Finalises the timestepper by cleaning up allocated memory
   subroutine finalise_timestepper()
+    integer :: i, rank, ierr
+    double precision :: total
+
+    if (timing_on) then
+      call mpi_comm_rank(MPI_COMM_WORLD, rank, ierr)
+      if (rank == 0) then
+        total=sum(timed_secs(1:ntimed))
+        do i=1, ntimed
+          print "(a,a24,f12.3,a,f6.1,a)", "CTIME ", trim(timed_names(i)), timed_secs(i), " s ", &
+               100.0d0*timed_secs(i)/max(total, 1.0d-30), " %"
+        end do
+        print "(a,a24,f12.3,a)", "CTIME ", "total", total, " s"
+      end if
+    end if
     deallocate(group_descriptors)
   end subroutine finalise_timestepper  
 
@@ -118,8 +145,18 @@ contains
 
     integer :: m
     type(kernel_entry_type) :: kernel
+    double precision :: t0
 
     do m=1, size(entries)
+      if (current_state%only_compute_on_sample_timestep .and. is_sample_only(entries(m)%name)) then
+        if (.not. current_state%diagnostic_sample_timestep) cycle
+        if (diag_async) then   ! (no update host: under managed memory it migrates the pages to the host)
+          call diag_async_add(current_state, entries(m), group_descriptor%type == GROUP_TYPE_INTERCHANGE)
+          cycle
+        end if
+        call sample_update_host(current_state)
+      end if
+      if (timing_on) t0=mpi_wtime()
       select case (dispatch_mode(entries(m)%name, current_state%timestep))
       case (DISPATCH_GPU)
         if (get_whole_kernel(entries(m)%name, kernel)) call kernel%ptr(current_state)
@@ -134,8 +171,66 @@ contains
       case default
         call run_cpu_member(current_state, group_descriptor, entries(m))
       end select
+      if (timing_on) call add_time(entries(m)%name, mpi_wtime()-t0)
     end do
+    if (diag_async) call diag_async_launch()
   end subroutine timestep_dispatched
+
+  !> Before the first host diagnostics component of a sample step: copy the fields the diagnostics read to the
+  !! host (needed with explicit device data; with managed memory or on the CPU the fields are not present in the
+  !! OpenACC sense and if_present makes this a no-op).
+  subroutine sample_update_host(current_state)
+    type(model_state_type), intent(inout) :: current_state
+    integer, save :: last_step=-1
+    integer :: n
+
+    if (current_state%timestep == last_step) return
+    last_step=current_state%timestep
+    !$acc wait
+    if (allocated(current_state%u%data)) then
+      !$acc update host(current_state%u%data) if_present
+    end if
+    if (allocated(current_state%v%data)) then
+      !$acc update host(current_state%v%data) if_present
+    end if
+    if (allocated(current_state%w%data)) then
+      !$acc update host(current_state%w%data) if_present
+    end if
+    if (allocated(current_state%th%data)) then
+      !$acc update host(current_state%th%data) if_present
+    end if
+    if (allocated(current_state%p%data)) then
+      !$acc update host(current_state%p%data) if_present
+    end if
+    do n=1, current_state%number_q_fields
+      if (allocated(current_state%q(n)%data)) then
+        !$acc update host(current_state%q(n)%data) if_present
+      end if
+    end do
+    if (allocated(current_state%vis_coefficient%data)) then
+      !$acc update host(current_state%vis_coefficient%data) if_present
+    end if
+    if (allocated(current_state%diff_coefficient%data)) then
+      !$acc update host(current_state%diff_coefficient%data) if_present
+    end if
+  end subroutine sample_update_host
+
+  subroutine add_time(name, secs)
+    character(len=*), intent(in) :: name
+    double precision, intent(in) :: secs
+    integer :: i
+
+    do i=1, ntimed
+      if (trim(timed_names(i)) == trim(name)) then
+        timed_secs(i)=timed_secs(i)+secs
+        return
+      end if
+    end do
+    if (ntimed == MAX_TIMED) return
+    ntimed=ntimed+1
+    timed_names(ntimed)=name
+    timed_secs(ntimed)=secs
+  end subroutine add_time
 
   !> Runs one member's CPU callback: once (entire group) or for every column (interchange group)
   subroutine run_cpu_member(current_state, group_descriptor, entry)

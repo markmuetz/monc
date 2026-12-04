@@ -1,3 +1,28 @@
+#ifdef MONC_MIXED
+!> Mixed-precision build (-DMONC_MIXED): the iterative solver (double work arrays exchanged with the halo routines,
+!! which take single-precision fields in this build) is not available; this stub stops if the component is enabled.
+module iterativesolver_mod
+  use monc_component_mod, only : component_descriptor_type
+  use state_mod, only : model_state_type
+  use logging_mod, only : LOG_ERROR, log_master_log
+  implicit none
+  private
+  public iterativesolver_get_descriptor
+contains
+  type(component_descriptor_type) function iterativesolver_get_descriptor()
+    iterativesolver_get_descriptor%name="iterativesolver"
+    iterativesolver_get_descriptor%version=0.1
+    iterativesolver_get_descriptor%initialisation=>initialisation_callback
+    iterativesolver_get_descriptor%timestep=>initialisation_callback
+    iterativesolver_get_descriptor%finalisation=>initialisation_callback
+  end function iterativesolver_get_descriptor
+
+  subroutine initialisation_callback(current_state)
+    type(model_state_type), target, intent(inout) :: current_state
+    call log_master_log(LOG_ERROR, "iterativesolver is not available in the mixed-precision build (-DMONC_MIXED)")
+  end subroutine initialisation_callback
+end module iterativesolver_mod
+#else
 !> This is the iterative pressure solver and uses a Jacobi preconditioned BiCGStab which we implement here
 module iterativesolver_mod
   use monc_component_mod, only : component_descriptor_type
@@ -797,3 +822,4 @@ contains
     call mpi_waitall(2, combined_handles, MPI_STATUSES_IGNORE, ierr)
   end subroutine complete_psrce_calculation 
 end module iterativesolver_mod
+#endif

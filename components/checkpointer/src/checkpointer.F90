@@ -19,7 +19,8 @@ module checkpointer_mod
 
   character(len=STRING_LENGTH), save :: checkpoint_file !< The checkpoint write file base name
   logical, save :: unique_per_dump, &     !< Whether to make each model dump a unique filename
-       enable_write
+       enable_write, &
+       sequential_write=.false. !< GPU port: write rank by rank (NetCDF built without parallel I/O)
   integer, save :: checkpoint_frequency
 
   public checkpointer_get_descriptor
@@ -48,6 +49,8 @@ contains
     checkpoint_file=options_get_string(current_state%options_database, "checkpoint_file")
     unique_per_dump=options_get_logical(current_state%options_database, "checkpoint_unique_per_dump")
     internal_write_mode=options_get_string(current_state%options_database, "checkpoint_internal_write")
+    if (options_has_key(current_state%options_database, "checkpoint_sequential_write")) &
+         sequential_write=options_get_logical(current_state%options_database, "checkpoint_sequential_write")
     if (trim(internal_write_mode) .eq. "always") then
       enable_write=.true.
     else if (trim(internal_write_mode) .eq. "never") then
@@ -104,9 +107,9 @@ contains
     call cpu_time(start_dump_time)
     if (unique_per_dump) then
       call generate_unique_filename(current_state, unique_fn)
-      call write_checkpoint_file(current_state, unique_fn)
+      call write_checkpoint_file(current_state, unique_fn, sequential_write)
     else
-      call write_checkpoint_file(current_state, checkpoint_file)
+      call write_checkpoint_file(current_state, checkpoint_file, sequential_write)
     end if
     ! Barrier here to ensure all processes dumped before log_log stats (is there a better way?)
     call mpi_barrier(current_state%parallel%monc_communicator, ierr)

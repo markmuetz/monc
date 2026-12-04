@@ -1,19 +1,22 @@
 !> Whole-field (OpenACC) version of tvd_advection for theta and q (BOMEX: flow fields by pw_advection).
 !!
 !! The column sweep of tvdadvection.F90 carries the x- and y-face fluxes from one column to the next. Here face
-!! fluxes are computed for every column first (one thread per column, ultflx from EPCC's OpenACC MONC, see
-!! gpu_ultimateflux.F90), into 3D arrays: fx(:,j,i) is the flux through the west face of column (j,i), fy(:,j,i)
+!! fluxes are computed for every column first, into 3D arrays (default: one thread per point, gpu_tvdflux.F90, the
+!! same arithmetic; gpu_tvd_ultflx=.true.: one thread per column, ultflx from EPCC's OpenACC MONC, gpu_ultimateflux.F90): fx(:,j,i) is the flux through the west face of column (j,i), fy(:,j,i)
 !! the north face, fz(:,j,i) the bottom faces. Then the y flux through the north face of the last row is replaced by
-!! that of the south face of the first row (the original's periodic "y flux wrap"), and the divergence is added to the
+!! that of the south face of the first row (the original's periodic "y flux wrap", over MPI with several y ranks), and the divergence is added to the
 !! source term point by point in the original's order. Each field has its own pass, so fields never share fluxes.
 module gpu_tvdadvection_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
   use logging_mod, only : LOG_ERROR, log_master_log
   use gpu_pointwise_mod, only : grid_dims
   use gpu_ultimateflux_mod, only : ultflx
+  use gpu_tvdflux_mod, only : tvd_face_fluxes
   use tvdadvection_mod, only : advect_flow, advect_th, advect_q, advect_tracer
+  use optionsdatabase_mod, only : options_has_key, options_get_logical
+  use gpu_halo_mod, only : exchange_shift
   implicit none
 
 #ifndef TEST_MODE
@@ -21,8 +24,10 @@ module gpu_tvdadvection_mod
 #endif
 
   real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable, save :: fx, fy, fz
+  real(kind=DEFAULT_PRECISION), dimension(:), allocatable, save :: wsb, wrb   ! y flux wrap buffers (several y ranks)
+  logical, save :: use_ultflx=.false.   ! gpu_tvd_ultflx=.true.: EPCC's column-per-thread ultflx (slower)
 
-  public gpu_tvdadvection_timestep
+  public gpu_tvdadvection_timestep, y_flux_wrap   ! y_flux_wrap public for the standalone halo test
 contains
 
   subroutine gpu_tvdadvection_timestep(current_state)
@@ -33,13 +38,13 @@ contains
     if (advect_flow .or. (advect_tracer .and. current_state%n_tracers > 0)) &
          call log_master_log(LOG_ERROR, "gpu_dyn tvd_advection: theta and q only")
     if (.not. (advect_th .or. advect_q)) return
-    if (current_state%parallel%dim_sizes(Y_INDEX) /= 1) &
-         call log_master_log(LOG_ERROR, "gpu_dyn tvd_advection: y flux wrap over MPI not done yet (one rank in y)")
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     if (.not. allocated(fx)) then
       allocate(fx(nz, ny, nx), fy(nz, ny, nx), fz(nz, ny, nx))
       fx=0.0_DEFAULT_PRECISION; fy=0.0_DEFAULT_PRECISION; fz=0.0_DEFAULT_PRECISION
       !$acc enter data copyin(fx, fy, fz)
+      if (options_has_key(current_state%options_database, "gpu_tvd_ultflx")) &
+           use_ultflx=options_get_logical(current_state%options_database, "gpu_tvd_ultflx")
     end if
     dt=current_state%dtm*2.0_DEFAULT_PRECISION
     if (current_state%scalar_stepping == FORWARD_STEPPING) dt=current_state%dtm
@@ -65,8 +70,8 @@ contains
   subroutine advect_scalar(current_state, dt, zf, sf)
     type(model_state_type), target, intent(inout) :: current_state
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: zf
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: sf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: zf
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: sf
     integer :: nz, ny, nx, ys, ye, xs, xe
 
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
@@ -75,6 +80,7 @@ contains
       call face_fluxes(nz, ny, nx, ys, ye, xs, xe, current_state%u%data, current_state%v%data, current_state%w%data, &
            zf, current_state%local_grid%local_domain_end_index, current_state%local_grid%size, hc%cx, hc%cy, &
            current_state%parallel%my_coords, current_state%parallel%dim_sizes, dt, vc%rdz, vc%rdzn, vc%dzn, fx, fy, fz)
+      call y_flux_wrap(current_state, nz, ny, nx, ys, ye, xs, xe, fy)
       call divergence(nz, ny, nx, ys, ye, xs, xe, current_state%u%data, current_state%v%data, current_state%w%data, &
            hc%cx, hc%cy, vc%tzc1, vc%tzc2, fx, fy, fz, sf)
     end associate
@@ -83,7 +89,7 @@ contains
   subroutine face_fluxes(nz, ny, nx, ys, ye, xs, xe, u, v, w, zf, end_index, grid_size, cx, cy, my_coords, dim_sizes, &
        dt, rdz, rdzn, dzn, fx, fy, fz)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), dimension(nz, ny, nx), intent(in) :: u, v, w, zf
+    real(kind=FIELD_PRECISION), dimension(nz, ny, nx), intent(in) :: u, v, w, zf
     integer, dimension(3), intent(in) :: end_index, grid_size, my_coords, dim_sizes
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy, dt
     real(kind=DEFAULT_PRECISION), dimension(nz), intent(in) :: rdz, rdzn, dzn
@@ -92,29 +98,89 @@ contains
 
     ei=end_index; gs=grid_size; mc=my_coords; ds=dim_sizes
     ! the original's columns: the halo row ys-1 (xs-1..xe), the halo column xs-1 (ys..ye) and the interior
-    !$acc parallel loop collapse(2) default(present) copyin(ei, gs, mc, ds)
-    do i=xs-1, xe
-      do j=ys-1, ye
-        call ultflx(j, i, u, v, w, j, i, zf, ei, gs, cx, cy, mc, ds, 0, dt, fy(:, j, i), fz(:, j, i), &
-             fx(:, j, i+1), rdz, rdzn, dzn, 2, nz)
+    if (use_ultflx) then
+      !$acc parallel loop collapse(2) default(present) copyin(ei, gs, mc, ds)
+      do i=xs-1, xe
+        do j=ys-1, ye
+          call ultflx(j, i, u, v, w, j, i, zf, ei, gs, cx, cy, mc, ds, 0, dt, fy(:, j, i), fz(:, j, i), &
+               fx(:, j, i+1), rdz, rdzn, dzn, 2, nz)
+        end do
       end do
-    end do
-    ! y flux wrap (one rank in y): north face of the last row = south face of the first row
+    else
+      call tvd_face_fluxes(nz, ny, nx, ys, ye, xs, xe, end_index(Y_INDEX), my_coords(Y_INDEX) == dim_sizes(Y_INDEX)-1, &
+           u, v, w, zf, cx, cy, dt, rdz, rdzn, dzn, fx, fy, fz)
+    end if
+  end subroutine face_fluxes
+
+  !> y flux wrap: the north face of the last row of the last y rank = the south face of the first row of y rank 0
+  !! (columns xs-1..xe, levels 1..nz). One rank in y: a local copy; else rank y=0 sends to neighbours(Y,1), the last
+  !! y rank receives from neighbours(Y,3) (tvdadvection.F90 register/complete_y_flux_wrap_*).
+  subroutine y_flux_wrap(current_state, nz, ny, nx, ys, ye, xs, xe, fy)
+    type(model_state_type), target, intent(inout) :: current_state
+    integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
+    real(kind=DEFAULT_PRECISION), dimension(nz, ny, nx), intent(inout) :: fy
+    integer :: i, j, n, yc, last, dest, src
+    yc=current_state%parallel%my_coords(Y_INDEX)
+    last=current_state%parallel%dim_sizes(Y_INDEX)-1
+    if (last == 0) then
+      !$acc parallel loop collapse(2) default(present)
+      do i=xs-1, xe
+        do j=1, nz
+          fy(j, ye, i)=fy(j, ys-1, i)
+        end do
+      end do
+      return
+    end if
+    if (yc /= 0 .and. yc /= last) return
+    n=nz*(xe-xs+2)
+    if (.not. allocated(wsb)) then
+      allocate(wsb(n), wrb(n))
+      !$acc enter data create(wsb, wrb)
+    end if
+    dest=-1; src=-1
+    if (yc == 0) then
+      dest=current_state%local_grid%neighbours(Y_INDEX, 1)
+      call row_to_buf(nz, ny, nx, ys-1, xs, xe, fy, wsb)
+    end if
+    if (yc == last) src=current_state%local_grid%neighbours(Y_INDEX, 3)
+    call exchange_shift(current_state, wsb, n, dest, wrb, n, src, 401)
+    if (yc == last) call buf_to_row(nz, ny, nx, ye, xs, xe, fy, wrb)
+  end subroutine y_flux_wrap
+
+  subroutine row_to_buf(nz, ny, nx, j0, xs, xe, a, buf)
+    integer, intent(in) :: nz, ny, nx, j0, xs, xe
+    real(kind=DEFAULT_PRECISION), intent(in) :: a(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(inout) :: buf(nz, xs-1:xe)
+    integer :: i, k
     !$acc parallel loop collapse(2) default(present)
     do i=xs-1, xe
-      do j=1, nz
-        fy(j, ye, i)=fy(j, ys-1, i)
+      do k=1, nz
+        buf(k,i)=a(k,j0,i)
       end do
     end do
-  end subroutine face_fluxes
+  end subroutine row_to_buf
+
+  subroutine buf_to_row(nz, ny, nx, j0, xs, xe, a, buf)
+    integer, intent(in) :: nz, ny, nx, j0, xs, xe
+    real(kind=DEFAULT_PRECISION), intent(inout) :: a(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: buf(nz, xs-1:xe)
+    integer :: i, k
+    !$acc parallel loop collapse(2) default(present)
+    do i=xs-1, xe
+      do k=1, nz
+        a(k,j0,i)=buf(k,i)
+      end do
+    end do
+  end subroutine buf_to_row
 
   !> differentiate_face_values of tvdadvection.F90 (with differentiate_top) at every interior point
   subroutine divergence(nz, ny, nx, ys, ye, xs, xe, u, v, w, cx, cy, tzc1, tzc2, fx, fy, fz, sf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), dimension(nz, ny, nx), intent(in) :: u, v, w, fx, fy, fz
+    real(kind=DEFAULT_PRECISION), dimension(nz, ny, nx), intent(in) :: fx, fy, fz
+    real(kind=FIELD_PRECISION), dimension(nz, ny, nx), intent(in) :: u, v, w
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     real(kind=DEFAULT_PRECISION), dimension(nz), intent(in) :: tzc1, tzc2
-    real(kind=DEFAULT_PRECISION), dimension(nz, ny, nx), intent(inout) :: sf
+    real(kind=FIELD_PRECISION), dimension(nz, ny, nx), intent(inout) :: sf
     integer :: i, j, k
 
     !$acc parallel loop collapse(3) default(present)

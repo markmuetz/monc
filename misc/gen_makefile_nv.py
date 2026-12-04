@@ -14,7 +14,7 @@ src, build = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 build.mkdir(parents=True, exist_ok=True)
 EXCL_NAMES = {"petsc_solver.F90", "casim.F90", "casim_profile_dgs.F90", "socrates_couple.F90", "xiosbridge.F90",
               "iodriver.F90"}
-EXCL_DIRS = {"test", "socrates_monc_interface", "casim_monc_diagnostics", "um_modules_core", "build", "docs"}
+EXCL_DIRS = {"test", "test_gpu", "socrates_monc_interface", "casim_monc_diagnostics", "um_modules_core", "build", "docs"}
 files = []
 for top in ["model_core", "io", "components", "testcases"]:
     for p in sorted((src / top).rglob("*.F90")):
@@ -72,7 +72,9 @@ fobjs = []
 for p in files:
     o = obj(p); fobjs.append(o)
     deps = sorted({obj(defs[u]) for u in uses[p] if u in defs and defs[u] != p})
-    rules += [f"{o}: {p} {' '.join(deps)} {' '.join(map(str, sorted(incs[p])))}", "\t$(FC) $(FFLAGS) -c $< -o $@"]
+    # a source can ask for extra flags appended after FFLAGS: a line "!nvflags: <flags>" (e.g. -noacc)
+    extra = " ".join(re.findall(r"^!nvflags:(.*)$", p.read_text(errors="ignore"), re.M)).strip()
+    rules += [f"{o}: {p} {' '.join(deps)} {' '.join(map(str, sorted(incs[p])))}", f"\t$(FC) $(FFLAGS) {extra} -c $< -o $@"]
 out += ["OBJS = " + " ".join(fobjs + cobjs), "", "monc: $(OBJS)", "\t$(FC) $(FFLAGS) -o $@ $(OBJS) $(LIBS)", "",
         "clean:", "\trm -f *.o *.mod monc", ""] + rules
 (build / "Makefile").write_text("\n".join(out) + "\n")

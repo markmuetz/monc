@@ -6,7 +6,7 @@
 !! Note that we use quite a lot of buffer space here, this could be cut down if Y=X dimensions so some optimisation on memory
 !! could be done there in that case
 module pencil_fft_mod
-  use datadefn_mod, only : DEFAULT_PRECISION, PRECISION_TYPE
+  use datadefn_mod, only : DEFAULT_PRECISION, PRECISION_TYPE, FIELD_PRECISION
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX, global_grid_type
   use state_mod, only : model_state_type
   use, intrinsic :: iso_c_binding
@@ -125,10 +125,18 @@ contains
   !! @param target_data Frequency domain real representation of the time domain source which is allocated here
   subroutine perform_forward_3dfft(current_state, source_data, target_data)
     type(model_state_type), target, intent(inout) :: current_state
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: source_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: source_data
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(out) :: target_data
+#ifdef MONC_MIXED
+    ! single-precision field: the FFT works on a double copy
+    real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: source_dp
+
+    source_dp=source_data
+    call transpose_and_forward_fft_in_y(current_state, source_dp, buffer1, real_buffer1)
+#else
    
     call transpose_and_forward_fft_in_y(current_state, source_data, buffer1, real_buffer1)
+#endif
     call transpose_and_forward_fft_in_x(current_state, real_buffer1, buffer2, real_buffer2)
 
     call transpose_to_pencil(y_from_x_transposition, (/X_INDEX, Z_INDEX, Y_INDEX/), dim_x_comm, BACKWARD, &
@@ -147,7 +155,13 @@ contains
   subroutine perform_backwards_3dfft(current_state, source_data, target_data)
     type(model_state_type), target, intent(inout) :: current_state
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: source_data
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(out) :: target_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(out) :: target_data
+#ifdef MONC_MIXED
+    ! single-precision field: the FFT works on a double copy
+    real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: target_dp
+
+    allocate(target_dp(size(target_data,1), size(target_data,2), size(target_data,3)))
+#endif
 
     call transpose_to_pencil(y_from_z_2_transposition, (/Z_INDEX, Y_INDEX, X_INDEX/), dim_y_comm, FORWARD, &
        source_data, real_buffer3)
@@ -155,7 +169,12 @@ contains
        real_buffer3, real_buffer2)
 
     call transpose_and_backward_fft_in_x(current_state, real_buffer2, buffer2, real_buffer1)
+#ifdef MONC_MIXED
+    call transpose_and_backward_fft_in_y(current_state, real_buffer1, buffer1, target_dp)
+    target_data=target_dp
+#else
     call transpose_and_backward_fft_in_y(current_state, real_buffer1, buffer1, target_data)
+#endif
   end subroutine perform_backwards_3dfft
 
   !> Initialises memory for the buffers used in the FFT

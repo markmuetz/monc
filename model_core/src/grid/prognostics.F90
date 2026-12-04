@@ -1,7 +1,7 @@
 !> Contains prognostic field definitions and functions
 module prognostics_mod
   use grids_mod, only : PRIMAL_GRID
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use mpi, only : MPI_REQUEST_NULL
   implicit none
 
@@ -13,7 +13,7 @@ module prognostics_mod
   type, public :: prognostic_field_type
     logical :: active = .false., halo_allocated=.false.
     integer, dimension(3) :: grid  !< The grid that this prognostic lives on per dimension
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: data !< The 3D data associated with this field
+    real(kind=FIELD_PRECISION), dimension(:,:,:), allocatable :: data !< The 3D data associated with this field
     real(kind=DEFAULT_PRECISION), dimension(:), allocatable :: flux_previous_y, flux_y_buffer
     real(kind=DEFAULT_PRECISION), dimension(:,:), allocatable :: flux_previous_x
     integer :: async_flux_handle = MPI_REQUEST_NULL

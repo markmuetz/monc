@@ -5,7 +5,7 @@
 module gpu_pointwise_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING, CENTRED_STEPPING
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use logging_mod, only : LOG_ERROR, log_master_log
   use science_constants_mod, only : rlargep
   use coriolis_mod, only : fcoriol, geostrophic_wind_x, geostrophic_wind_y
@@ -47,7 +47,7 @@ contains
 
   subroutine zero3(nz, ny, nx, a)
     integer, intent(in) :: nz, ny, nx
-    real(kind=DEFAULT_PRECISION), intent(out) :: a(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(out) :: a(nz, ny, nx)
     integer :: i, j, k
     !$acc parallel loop collapse(3) default(present)
     do i=1, nx
@@ -84,8 +84,9 @@ contains
 
   subroutine buoy_th(nz, ny, nx, buoy_co, th, sw)
     integer, intent(in) :: nz, ny, nx
-    real(kind=DEFAULT_PRECISION), intent(in) :: buoy_co(nz), th(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sw(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: buoy_co(nz)
+    real(kind=FIELD_PRECISION), intent(in) :: th(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sw(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: w_buoyancy
     !$acc parallel loop collapse(3) default(present) private(w_buoyancy)
@@ -101,8 +102,9 @@ contains
 
   subroutine buoy_q(nz, ny, nx, cqn, buoy_co, thref, q, sw)
     integer, intent(in) :: nz, ny, nx
-    real(kind=DEFAULT_PRECISION), intent(in) :: cqn, buoy_co(nz), thref(nz), q(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sw(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: cqn, buoy_co(nz), thref(nz)
+    real(kind=FIELD_PRECISION), intent(in) :: q(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sw(nz, ny, nx)
     integer :: i, j, k
     !$acc parallel loop collapse(3) default(present)
     do i=1, nx
@@ -130,22 +132,22 @@ contains
 
   subroutine coriolis_kernel(nz, ny, nx, ys, ye, xs, xe, hy, hx, fc, ugal, vgal, gwx, gwy, u, v, su, sv)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe, hy, hx
-    real(kind=DEFAULT_PRECISION), intent(in) :: fc, ugal, vgal, gwx(nz), gwy(nz), u(nz, ny, nx), v(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: su(nz, ny, nx), sv(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: fc, ugal, vgal, gwx(nz), gwy(nz)
+    real(kind=FIELD_PRECISION), intent(in) :: u(nz, ny, nx), v(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: su(nz, ny, nx), sv(nz, ny, nx)
     integer :: i, j, k
     logical :: halo, keep
-    !$acc parallel loop collapse(2) default(present) private(halo, keep)
+    !$acc parallel loop collapse(3) default(present) private(halo, keep)
     do i=1, nx
       do j=1, ny
-        halo=j < ys .or. i < xs .or. j > ye .or. i > xe
-        keep=.not. halo .or. (j == hy .and. i <= xe .and. i >= xs-1) .or. (i == hx .and. j >= ys .and. j <= ye)
-        if (keep) then
-          !$acc loop seq
-          do k=2, nz
+        do k=2, nz
+          halo=j < ys .or. i < xs .or. j > ye .or. i > xe
+          keep=.not. halo .or. (j == hy .and. i <= xe .and. i >= xs-1) .or. (i == hx .and. j >= ys .and. j <= ye)
+          if (keep) then
             su(k,j,i)=su(k,j,i)+fc*(0.25_DEFAULT_PRECISION*(v(k,j,i)+v(k,j,i+1)+v(k,j-1,i)+v(k,j-1,i+1))+vgal-gwy(k))
             sv(k,j,i)=sv(k,j,i)-fc*(0.25_DEFAULT_PRECISION*(u(k,j,i)+u(k,j,i-1)+u(k,j+1,i)+u(k,j+1,i-1))+ugal-gwx(k))
-          end do
-        end if
+          end if
+        end do
       end do
     end do
   end subroutine coriolis_kernel
@@ -176,8 +178,9 @@ contains
   !> s -= dmpco*(z - (bar - gal)) for wind (with_gal), s -= dmpco*(z - bar) for scalars, k=kmin..kmax
   subroutine damp_field(nz, ny, nx, ys, ye, xs, xe, kmin, kmax, dmpco, zf, bar, gal, sf, with_gal)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe, kmin, kmax
-    real(kind=DEFAULT_PRECISION), intent(in) :: dmpco(nz), zf(nz, ny, nx), bar(nz), gal
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sf(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: dmpco(nz), bar(nz), gal
+    real(kind=FIELD_PRECISION), intent(in) :: zf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sf(nz, ny, nx)
     logical, intent(in), optional :: with_gal
     integer :: i, j, k
     logical :: wg
@@ -206,8 +209,9 @@ contains
 
   subroutine damp_w(nz, ny, nx, ys, ye, xs, xe, kmin, dmpcoz, zw, sw)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe, kmin
-    real(kind=DEFAULT_PRECISION), intent(in) :: dmpcoz(nz), zw(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sw(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: dmpcoz(nz)
+    real(kind=FIELD_PRECISION), intent(in) :: zw(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sw(nz, ny, nx)
     integer :: i, j, k
     !$acc parallel loop collapse(3) default(present)
     do i=xs, xe
@@ -243,7 +247,7 @@ contains
   subroutine galilean(nz, ny, nx, ugal, vgal, u, zu, v, zv)
     integer, intent(in) :: nz, ny, nx
     real(kind=DEFAULT_PRECISION), intent(in) :: ugal, vgal
-    real(kind=DEFAULT_PRECISION), intent(inout) :: u(nz, ny, nx), zu(nz, ny, nx), v(nz, ny, nx), zv(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: u(nz, ny, nx), zu(nz, ny, nx), v(nz, ny, nx), zv(nz, ny, nx)
     integer :: i, j, k
     !$acc parallel loop collapse(3) default(present)
     do i=1, nx
@@ -260,19 +264,24 @@ contains
 
   subroutine pstep_kernel(nz, ny, nx, ys, ye, xs, xe, dtmtmp, cx, cy, rdzn, sbc, ugal, vgal, p, zu, zv, zw)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in) :: dtmtmp, cx, cy, rdzn(nz), ugal, vgal, p(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: dtmtmp, cx, cy, rdzn(nz), ugal, vgal
+    real(kind=FIELD_PRECISION), intent(in) :: p(nz, ny, nx)
     logical, intent(in) :: sbc
-    real(kind=DEFAULT_PRECISION), intent(inout) :: zu(nz, ny, nx), zv(nz, ny, nx), zw(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: zu(nz, ny, nx), zv(nz, ny, nx), zw(nz, ny, nx)
     integer :: i, j, k
-    !$acc parallel loop collapse(2) default(present)
+    !$acc parallel loop collapse(3) default(present)
     do i=xs, xe
       do j=ys, ye
-        !$acc loop seq
         do k=2, nz
           zu(k,j,i)=zu(k,j,i)+2.0_DEFAULT_PRECISION*cx*dtmtmp*(p(k,j,i)-p(k,j,i+1))
           zv(k,j,i)=zv(k,j,i)+2.0_DEFAULT_PRECISION*cy*dtmtmp*(p(k,j,i)-p(k,j+1,i))
           if (k .lt. nz) zw(k,j,i)=zw(k,j,i)+2.0_DEFAULT_PRECISION*rdzn(k+1)*dtmtmp*(p(k,j,i)-p(k+1,j,i))
         end do
+      end do
+    end do
+    !$acc parallel loop collapse(2) default(present)
+    do i=xs, xe
+      do j=ys, ye
         if (sbc) then
           zu(1,j,i)=-zu(2,j,i)-2.0_DEFAULT_PRECISION*ugal
           zv(1,j,i)=-zv(2,j,i)-2.0_DEFAULT_PRECISION*vgal
@@ -341,11 +350,11 @@ contains
 
   subroutine flow_minmax(nz, ny, nx, ys, ye, xs, xe, zu, zv, zw, zumin, zumax, zvmin, zvmax, abswmax)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in) :: zu(nz, ny, nx), zv(nz, ny, nx), zw(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(in) :: zu(nz, ny, nx), zv(nz, ny, nx), zw(nz, ny, nx)
     real(kind=DEFAULT_PRECISION), intent(out) :: zumin, zumax, zvmin, zvmax
     real(kind=DEFAULT_PRECISION), intent(inout) :: abswmax(nz)
     integer :: i, j, k
-    real(kind=DEFAULT_PRECISION) :: wm
+    real(kind=DEFAULT_PRECISION) :: wm, wpart(nz, nx)
 
     zumin=rlargep; zumax=-rlargep; zvmin=rlargep; zvmax=-rlargep
     !$acc parallel loop collapse(3) default(present) reduction(min:zumin, zvmin) reduction(max:zumax, zvmax)
@@ -357,17 +366,29 @@ contains
         end do
       end do
     end do
-    !$acc parallel loop gang default(present) private(wm)
-    do k=2, nz-1
-      wm=abswmax(k)
-      !$acc loop vector collapse(2) reduction(max:wm)
-      do i=xs, xe
+    ! |w| max per level in two coalesced stages (max is exact in any order)
+    !$acc data create(wpart)
+    !$acc parallel loop gang vector collapse(2) default(present) private(wm)
+    do i=xs, xe
+      do k=2, nz-1
+        wm=-rlargep
+        !$acc loop seq
         do j=ys, ye
           wm=max(wm, abs(zw(k,j,i)))
         end do
+        wpart(k,i)=wm
+      end do
+    end do
+    !$acc parallel loop default(present) private(wm)
+    do k=2, nz-1
+      wm=abswmax(k)
+      !$acc loop seq
+      do i=xs, xe
+        wm=max(wm, wpart(k,i))
       end do
       abswmax(k)=wm
     end do
+    !$acc end data
   end subroutine flow_minmax
 
   !> One field, all interior columns: stepfields.F90 step_column_in_slice + step_field (sav used if with_sav)
@@ -376,24 +397,18 @@ contains
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
     logical, intent(in) :: flow_field, with_sav, smooth, centred
     real(kind=DEFAULT_PRECISION), intent(in) :: dtm, gal, c1, c2
-    real(kind=DEFAULT_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx), sf(nz, ny, nx), sav(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx), sf(nz, ny, nx), sav(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: actual_gal, dtm_x2
 
     dtm_x2=2.0_DEFAULT_PRECISION*dtm
     actual_gal=merge(gal, real(0.0_DEFAULT_PRECISION, kind=DEFAULT_PRECISION), flow_field)
-    !$acc parallel loop collapse(2) default(present)
+    !$acc parallel loop collapse(3) default(present)
     do i=xs, xe
       do j=ys, ye
-        if (smooth) then
-          !$acc loop seq
-          do k=1, nz
-            f(k,j,i)=c1*f(k,j,i)+c2*zf(k,j,i)
-          end do
-        end if
-        sf(1,j,i)=0.0_DEFAULT_PRECISION
-        !$acc loop seq
         do k=1, nz
+          if (smooth) f(k,j,i)=c1*f(k,j,i)+c2*zf(k,j,i)
+          if (k == 1) sf(1,j,i)=0.0_DEFAULT_PRECISION
           if (with_sav .and. centred) sav(k,j,i)=zf(k,j,i)+actual_gal
           if (flow_field) f(k,j,i)=actual_gal+f(k,j,i)
           if (.not. centred) then
@@ -408,7 +423,7 @@ contains
 
   subroutine clip_negative(nz, ny, nx, ys, ye, xs, xe, zq)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(inout) :: zq(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: zq(nz, ny, nx)
     integer :: i, j, k
     !$acc parallel loop collapse(3) default(present)
     do i=xs, xe

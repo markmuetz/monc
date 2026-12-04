@@ -2,7 +2,7 @@
 !! simplecloud (saturation adjustment). Interior columns only, as the originals.
 module gpu_physics_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use logging_mod, only : LOG_ERROR, log_master_log
   use science_constants_mod, only : rlvap_over_cp
   use saturation_mod, only : qsaturation, dqwsatdt
@@ -64,8 +64,9 @@ contains
   !> apply_subsidence_to_flow_fields with local gradients (forcing.F90); note the default-real literal 2.0
   subroutine subs_wind(nz, ny, nx, ys, ye, xs, xe, w_subs, tzc1, tzc2, zf, sf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in) :: w_subs(nz), tzc1(nz), tzc2(nz), zf(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sf(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: w_subs(nz), tzc1(nz), tzc2(nz)
+    real(kind=FIELD_PRECISION), intent(in) :: zf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sf(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: usub
     !$acc parallel loop collapse(3) default(present) private(usub)
@@ -86,9 +87,10 @@ contains
   !> apply_subsidence_to_theta / _to_q_fields with local gradients; theta adds thref to the profile
   subroutine subs_scalar(nz, ny, nx, ys, ye, xs, xe, w_subs, rdzn, thref, add_ref, zf, sf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in) :: w_subs(nz), rdzn(nz), thref(nz), zf(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(in) :: w_subs(nz), rdzn(nz), thref(nz)
+    real(kind=FIELD_PRECISION), intent(in) :: zf(nz, ny, nx)
     logical, intent(in) :: add_ref
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sf(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: sub, pk, pkp1, pkm1
     !$acc parallel loop collapse(3) default(present) private(sub, pk, pkp1, pkm1)
@@ -125,7 +127,7 @@ contains
   subroutine add_profile(nz, ny, nx, ys, ye, xs, xe, force, sf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
     real(kind=DEFAULT_PRECISION), intent(in) :: force(nz)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sf(nz, ny, nx)
     integer :: i, j, k
     !$acc parallel loop collapse(3) default(present)
     do i=xs, xe
@@ -170,8 +172,8 @@ contains
     real(kind=DEFAULT_PRECISION), intent(in) :: dtm, one_over_exner_top
     logical, intent(in) :: fwd_field, fwd_scalar
     real(kind=DEFAULT_PRECISION), intent(in) :: rprefrcp(nz), prefrcp(nz), prefn(nz), thref(nz)
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(nz, ny, nx) :: qv0, ql0, th0, zqv, zql, zth
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(nz, ny, nx) :: sqv, sql, sth
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: qv0, ql0, th0, zqv, zql, zth
+    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: sqv, sql, sth
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: exner, one_over_exner, pmb, qv, qc, tdegk, qs, dqsdt, qsatfac, dmass, rlv
     rlv=rlvap_over_cp  ! module variable: copy to a local for the device

@@ -72,6 +72,7 @@ drybl_enabled=.false.
 kidtestcase_enabled=.false.
 shallow_convection_enabled=.false.
 snapshot_enabled=.false.          # direct NetCDF snapshots (no IO server), see components/gpudyn/src/snapshot.F90
+diag_writer_enabled=.false.       # direct NetCDF of published 1D/2D diagnostics (no IO server), components/gpudyn/src/diagwriter.F90
 gpu_dyn_enabled=.false.          # GPU port: registers whole-field kernels (gpu_components, twin_components)
 
 
@@ -91,12 +92,12 @@ dynamics_group_contents=kidtestcase, pw_advection, tvd_advection, th_advection, 
 
 solver_group_contents=pdf_analysis, mean_profiles, fftsolver, filter, iterativesolver, iterativesolver_single_prec, petsc_solver, cfltest
 pressure-terms_group_contents=pstep, swap_smooth, conditional_diagnostics_column
-last_group_contents=conditional_diagnostics_whole, snapshot, checkpointer, model_synopsis, termination_check, iobridge
+last_group_contents=conditional_diagnostics_whole, snapshot, diag_writer, checkpointer, model_synopsis, termination_check, iobridge
 
 # Component ordering for other stages
 
-initialisation_stage_ordering=decomposition, kidreader, kidtestcase, checkpointer, simplesetup, grid_manager, mean_profiles, swap_smooth, termination_check, simplecloud, casim, tracers, coriolis, buoyancy, cfltest, damping, diverr, fftsolver, filter, halo_swapper, iterativesolver, iterativesolver_single_prec, setfluxlook, lower_bc, physicsa, psrce, pw_advection, diffusion, set_consistent_lowbc, viscosity, smagorinsky, stepfields, stepping_direction, tvd_advection, model_synopsis, socrates_couple, lwrad_exponential, th_advection, randomnoise, forcing, immersed_boundary, ib_finalise, vert_filter, flux_budget, diagnostics_3d, profile_diagnostics, casim_profile_dgs, conditional_diagnostics_column, conditional_diagnostics_whole, pdf_analysis, subgrid_profile_diagnostics, scalar_diagnostics, lateral_bcs, petsc_solver, pstep, iobridge, snapshot, gpu_dyn
-finalisation_stage_ordering=iobridge, checkpointer, diverr, fftsolver, filter, grid_manager, halo_swapper, iterativesolver, iterativesolver_single_prec, physicsa, psrce, smagorinsky, tvd_advection, socrates_couple, lwrad_exponential, model_synopsis, mean_profiles, pdf_analysis, forcing, immersed_boundary,  ib_finalise, vert_filter, stepfields, flux_budget, coriolis, buoyancy, diffusion, lower_bc, viscosity, profile_diagnostics, pw_advection, th_advection, damping, simplecloud, tracers, pstep, conditional_diagnostics_whole, conditional_diagnostics_column
+initialisation_stage_ordering=decomposition, kidreader, kidtestcase, checkpointer, simplesetup, grid_manager, mean_profiles, swap_smooth, termination_check, simplecloud, casim, tracers, coriolis, buoyancy, cfltest, damping, diverr, fftsolver, filter, halo_swapper, iterativesolver, iterativesolver_single_prec, setfluxlook, lower_bc, physicsa, psrce, pw_advection, diffusion, set_consistent_lowbc, viscosity, smagorinsky, stepfields, stepping_direction, tvd_advection, model_synopsis, socrates_couple, lwrad_exponential, th_advection, randomnoise, forcing, immersed_boundary, ib_finalise, vert_filter, flux_budget, diagnostics_3d, profile_diagnostics, casim_profile_dgs, conditional_diagnostics_column, conditional_diagnostics_whole, pdf_analysis, subgrid_profile_diagnostics, scalar_diagnostics, lateral_bcs, petsc_solver, pstep, iobridge, snapshot, diag_writer, gpu_dyn
+finalisation_stage_ordering=iobridge, checkpointer, diag_writer, diverr, fftsolver, filter, grid_manager, halo_swapper, iterativesolver, iterativesolver_single_prec, physicsa, psrce, smagorinsky, tvd_advection, socrates_couple, lwrad_exponential, model_synopsis, mean_profiles, pdf_analysis, forcing, immersed_boundary,  ib_finalise, vert_filter, stepfields, flux_budget, coriolis, buoyancy, diffusion, lower_bc, viscosity, profile_diagnostics, pw_advection, th_advection, damping, simplecloud, tracers, pstep, conditional_diagnostics_whole, conditional_diagnostics_column
 
 # Control configuration
 nn_timesteps=-1

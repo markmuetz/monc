@@ -17,7 +17,7 @@ module snapshot_mod
   use monc_component_mod, only : component_descriptor_type
   use state_mod, only : model_state_type
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
-  use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH
+  use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH, FIELD_PRECISION
   use optionsdatabase_mod, only : options_has_key, options_get_real, options_get_string, options_get_logical, &
        options_get_integer, options_get_array_size
   use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
@@ -56,7 +56,7 @@ contains
       if (options_has_key(db, "snapshot_full")) full=options_get_logical(db, "snapshot_full")
       n=0
       if (options_has_key(db, "snapshot_steps")) then
-        n=options_get_array_size(db, "snapshot_steps")
+        if (options_has_key(db, "snapshot_stepsa_size")) n=options_get_array_size(db, "snapshot_steps")
         if (n == 0) then
           allocate(snap_steps(1)); snap_steps(1)=options_get_integer(db, "snapshot_steps")
         else
@@ -132,7 +132,7 @@ contains
     call put3(ncid, "u", current_state%u%data)
     call put3(ncid, "v", current_state%v%data)
     call put3(ncid, "w", current_state%w%data)
-    call put3(ncid, "th", current_state%th%data)
+    if (allocated(current_state%th%data)) call put3(ncid, "th", current_state%th%data)
     call put3(ncid, "p", current_state%p%data)
     do n=1, current_state%number_q_fields
       call put3(ncid, "q_"//trim(conv_to_string(n)), current_state%q(n)%data)
@@ -141,7 +141,7 @@ contains
       call put3(ncid, "zu", current_state%zu%data)
       call put3(ncid, "zv", current_state%zv%data)
       call put3(ncid, "zw", current_state%zw%data)
-      call put3(ncid, "zth", current_state%zth%data)
+      if (allocated(current_state%zth%data)) call put3(ncid, "zth", current_state%zth%data)
       do n=1, current_state%number_q_fields
         call put3(ncid, "zq_"//trim(conv_to_string(n)), current_state%zq(n)%data)
       end do
@@ -151,7 +151,7 @@ contains
     subroutine put3(ncid, name, a)
       integer, intent(in) :: ncid
       character(len=*), intent(in) :: name
-      real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: a
+      real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: a
       integer :: varid
       !$acc update host(a)
       call check(nf90_redef(ncid))

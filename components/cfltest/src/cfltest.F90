@@ -89,6 +89,13 @@ contains
       current_state%cvis=current_state%cvis*(current_state%dtm * 4)
   
       cfl_number=current_state%cvis/cvismax+current_state%cvel/cvelmax
+      if (l_monitor_cfl) &
+        call log_master_log(LOG_INFO, "CFLMON t="//trim(conv_to_string(current_state%time, 5))//" dtm="// &
+          trim(conv_to_string(current_state%dtm, 5))//" courant_sum="//trim(conv_to_string(current_state%cvel, 5))// &
+          " cu="//trim(conv_to_string(current_state%cvel_x*current_state%global_grid%configuration%horizontal%cx*current_state%dtm, 5))// &
+          " cv="//trim(conv_to_string(current_state%cvel_y*current_state%global_grid%configuration%horizontal%cy*current_state%dtm, 5))// &
+          " cw="//trim(conv_to_string(current_state%cvel_z*current_state%dtm, 5))// &
+          " visc="//trim(conv_to_string(current_state%cvis, 5))//" cfl_number="//trim(conv_to_string(cfl_number, 5)))
   
       current_state%absolute_new_dtm=current_state%dtm
       if (cfl_number .gt. 0.0_DEFAULT_PRECISION) then

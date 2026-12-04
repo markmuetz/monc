@@ -3,7 +3,7 @@
 module gpu_swapsmooth_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use logging_mod, only : LOG_ERROR, log_master_log
   implicit none
 
@@ -65,7 +65,7 @@ contains
   !> Classic swap (no smoothing: c1=1, c2=-1), as swap_and_smooth_classic with old_smoother=.false.
   subroutine classic_wind(nz, ny, nx, ys, ye, xs, xe, f, zf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: existing_value, c1, c2
 
@@ -85,8 +85,8 @@ contains
   subroutine robert_wind(nz, ny, nx, ys, ye, xs, xe, tsmth, gal, f, zf, savf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
     real(kind=DEFAULT_PRECISION), intent(in) :: tsmth, gal
-    real(kind=DEFAULT_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(in) :: savf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(in) :: savf(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: existing_value, c1, c2
 
@@ -107,7 +107,7 @@ contains
   subroutine robert_scalar(nz, ny, nx, ys, ye, xs, xe, tsmth, f, zf)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
     real(kind=DEFAULT_PRECISION), intent(in) :: tsmth
-    real(kind=DEFAULT_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: f(nz, ny, nx), zf(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: existing_value
 

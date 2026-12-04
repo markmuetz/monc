@@ -6,7 +6,7 @@
 !! procedure arguments and this mechanism can be used again and again. It implements bulk sending
 !! of all field data in one large message to reduce communication overhead
 module halo_communication_mod
-  use datadefn_mod, only : DEFAULT_PRECISION, PRECISION_TYPE
+  use datadefn_mod, only : DEFAULT_PRECISION, PRECISION_TYPE, FIELD_PRECISION
   use communication_types_mod, only : halo_communication_type, neighbour_description_type, &
        field_data_wrapper_type
   use prognostics_mod, only : prognostic_field_type
@@ -373,7 +373,7 @@ contains
     type(local_grid_type), intent(inout) :: local_grid
     integer, intent(in) :: corner_loc, x_target_index, y_target_index, halo_page
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: halo_buffer
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
 
     field_data(local_grid%local_domain_start_index(Z_INDEX):&
          local_grid%local_domain_end_index(Z_INDEX),&
@@ -406,7 +406,7 @@ contains
     type(local_grid_type), intent(inout) :: local_grid
     integer, intent(in) :: dim, target_index, halo_page
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: halo_buffer
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
 
     ! If the neighbours are the same then reverse our placement of the data due to wrapping
     ! around and order of
@@ -438,7 +438,7 @@ contains
     type(local_grid_type), intent(inout) :: local_grid
     integer, intent(in) :: dim, source_index, halo_page
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: halo_buffer
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
     
     if (dim == X_INDEX) then
        halo_buffer(:,:,halo_page) = field_data(local_grid%local_domain_start_index(Z_INDEX):&
@@ -466,7 +466,7 @@ contains
     type(local_grid_type), intent(inout) :: local_grid
     integer, intent(in) :: corner_loc, x_source_index, y_source_index, halo_page
     real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: halo_buffer
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
 
     !! TODO: hardcoded size of the corners
     halo_buffer(:,1,halo_page) = field_data(:,y_source_index,x_source_index)
@@ -485,7 +485,7 @@ contains
   !! @param my_rank My process id
   subroutine perform_local_data_copy_for_field(field_data, local_grid, my_rank, halo_depth, &
        involve_corners)
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
     type(local_grid_type), intent(inout) :: local_grid
     integer, intent(in) :: my_rank, halo_depth
     logical, intent(in) :: involve_corners
@@ -1057,7 +1057,7 @@ contains
   !! @param field_data The field data top copy into
   subroutine perform_local_data_copy_for_corners(my_rank, local_grid, field_data)
     type(local_grid_type), intent(inout) :: local_grid
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
     integer, intent(in) :: my_rank
 
     integer :: i, y_source_index, x_source_index, y_target_index, x_target_index
@@ -1121,7 +1121,7 @@ contains
   subroutine perform_local_data_copy_for_dimension(dim, my_rank, halo_depth, local_grid, &
        field_data)
     type(local_grid_type), intent(inout) :: local_grid
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout) :: field_data
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: field_data
     integer, intent(in) :: dim, my_rank, halo_depth
 
     integer i, target_index, source_index, hstart, hend

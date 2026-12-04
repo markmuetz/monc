@@ -1,11 +1,13 @@
 !> Whole-field (OpenACC) versions of set_consistent_lowbc, diverr and mean_profiles (no immersed boundaries).
 module gpu_misc_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING, PRESCRIBED_SURFACE_FLUXES, PRESCRIBED_SURFACE_VALUES
-  use datadefn_mod, only : DEFAULT_PRECISION, PRECISION_TYPE
+  use datadefn_mod, only : DEFAULT_PRECISION, PRECISION_TYPE, FIELD_PRECISION
   use grids_mod, only : X_INDEX, Y_INDEX
   use logging_mod, only : LOG_ERROR, log_master_log
   use gpu_pointwise_mod, only : grid_dims
+  use gpu_halo_mod, only : exchange_shift
   use mpi, only : MPI_IN_PLACE, MPI_SUM
+  use optionsdatabase_mod, only : options_has_key, options_get_logical
   use thadvection_mod, only : l_advect_mean_baroclinicity, fcoriol_over_G, rate_change_geostrophic_wind_x, &
        rate_change_geostrophic_wind_y, multiplicative_factor_x, multiplicative_factor_y
   implicit none
@@ -14,7 +16,11 @@ module gpu_misc_mod
   private
 #endif
 
-  public gpu_lowbc_timestep, gpu_diverr_timestep, gpu_meanprofiles_timestep, gpu_thadvection_timestep
+  public gpu_lowbc_timestep, gpu_diverr_timestep, gpu_meanprofiles_timestep, gpu_thadvection_timestep, &
+       gpu_psrce_timestep
+  real(kind=DEFAULT_PRECISION), allocatable, save :: part(:,:)   ! mean_profiles scratch (nz, nx)
+  real(kind=DEFAULT_PRECISION), allocatable, save :: psx(:,:), psy(:,:)   ! psrce send buffers
+
 contains
 
   ! ---------------------------------------------------------------------------------------------- set_consistent_lowbc
@@ -50,7 +56,7 @@ contains
   subroutine copy_level(nz, ny, nx, ys, ye, xs, xe, sgn, s)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
     real(kind=DEFAULT_PRECISION), intent(in) :: sgn
-    real(kind=DEFAULT_PRECISION), intent(inout) :: s(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: s(nz, ny, nx)
     integer :: i, j
     !$acc parallel loop collapse(2) default(present)
     do i=xs, xe
@@ -95,8 +101,8 @@ contains
   subroutine diverr_kernel(nz, ny, nx, ys, ye, xs, xe, timec, cx, cy, tzc1, tzc2, u, v, w, p, divmax)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
     real(kind=DEFAULT_PRECISION), intent(in) :: timec, cx, cy, tzc1(nz), tzc2(nz)
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(nz, ny, nx) :: u, v, w
-    real(kind=DEFAULT_PRECISION), intent(inout) :: p(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: u, v, w
+    real(kind=FIELD_PRECISION), intent(inout) :: p(nz, ny, nx)
     real(kind=DEFAULT_PRECISION), intent(out) :: divmax
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: pk, dm
@@ -121,14 +127,21 @@ contains
   end subroutine diverr_kernel
 
   ! ---------------------------------------------------------------------------------------------- mean_profiles
-  !> Horizontal means of u, zu, v, zv, th, zth, q(n), zq(n). Each level is summed sequentially in the order of
-  !! Fortran's sum over (j, i) so the result matches the original; one thread per level and field.
+  !> Horizontal means of u, zu, v, zv, th, zth, q(n), zq(n). With gpu_exact_means=.true. each level is summed
+  !! sequentially in the order of Fortran's sum over (j, i), so the result matches the original bit for bit (one
+  !! thread per level: slow, for twin checks). Default: a parallel reduction per level (rounding differs at ULP level).
   subroutine gpu_meanprofiles_timestep(current_state)
     type(model_state_type), target, intent(inout) :: current_state
     integer :: nz, ny, nx, ys, ye, xs, xe, n, nf, f, ierr
     real(kind=DEFAULT_PRECISION) :: rnhpts
     real(kind=DEFAULT_PRECISION), allocatable, save :: bar(:,:)
+    logical, save :: exact=.false., first=.true.
 
+    if (first) then
+      if (options_has_key(current_state%options_database, "gpu_exact_means")) &
+           exact=options_get_logical(current_state%options_database, "gpu_exact_means")
+      first=.false.
+    end if
     if (current_state%immersed%ib_enabled) call log_master_log(LOG_ERROR, "gpu_dyn mean_profiles: no immersed boundaries")
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     nf=4
@@ -140,20 +153,20 @@ contains
       if (size(bar, 2) /= nf .or. size(bar, 1) /= nz) deallocate(bar)
     end if
     if (.not. allocated(bar)) allocate(bar(nz, nf))
-    call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%u%data, bar(:, 1))
-    call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%zu%data, bar(:, 2))
-    call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%v%data, bar(:, 3))
-    call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%zv%data, bar(:, 4))
+    call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%u%data, bar(:, 1))
+    call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%zu%data, bar(:, 2))
+    call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%v%data, bar(:, 3))
+    call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%zv%data, bar(:, 4))
     f=5
     if (current_state%th%active) then
-      call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%th%data, bar(:, f))
-      call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%zth%data, bar(:, f+1))
+      call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%th%data, bar(:, f))
+      call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%zth%data, bar(:, f+1))
       f=f+2
     end if
     do n=1, current_state%number_q_fields
       if (current_state%q(n)%active) then
-        call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%q(n)%data, bar(:, f))
-        call level_sums(nz, ny, nx, ys, ye, xs, xe, current_state%zq(n)%data, bar(:, f+1))
+        call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%q(n)%data, bar(:, f))
+        call level_sums(exact, nz, ny, nx, ys, ye, xs, xe, current_state%zq(n)%data, bar(:, f+1))
         f=f+2
       end if
     end do
@@ -180,25 +193,70 @@ contains
     end associate
   end subroutine gpu_meanprofiles_timestep
 
-  subroutine level_sums(nz, ny, nx, ys, ye, xs, xe, a, s)
+  subroutine level_sums(exact, nz, ny, nx, ys, ye, xs, xe, a, s)
+    logical, intent(in) :: exact
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in) :: a(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(in) :: a(nz, ny, nx)
     real(kind=DEFAULT_PRECISION), intent(out) :: s(nz)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: t
-    !$acc parallel loop gang vector default(present) private(t)
-    do k=1, nz
-      t=0.0_DEFAULT_PRECISION
-      !$acc loop seq
-      do i=xs, xe
+    if (exact) then
+      !$acc parallel loop gang vector default(present) private(t)
+      do k=1, nz
+        t=0.0_DEFAULT_PRECISION
+        !$acc loop seq
+        do i=xs, xe
+          !$acc loop seq
+          do j=ys, ye
+            t=t+a(k,j,i)
+          end do
+        end do
+        s(k)=t
+      end do
+    else
+      ! two stages, both coalesced: partial sums over j for each (k, i), then over i
+      if (allocated(part)) then
+        if (size(part, 1) /= nz .or. size(part, 2) /= nx) then
+          !$acc exit data delete(part)
+          deallocate(part)
+        end if
+      end if
+      if (.not. allocated(part)) then
+        allocate(part(nz, nx))
+        !$acc enter data create(part)
+      end if
+      call partial_sums(nz, ny, nx, ys, ye, xs, xe, a, part, s)
+    end if
+  end subroutine level_sums
+
+  subroutine partial_sums(nz, ny, nx, ys, ye, xs, xe, a, part, s)
+    integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
+    real(kind=FIELD_PRECISION), intent(in) :: a(nz, ny, nx)
+    real(kind=DEFAULT_PRECISION), intent(inout) :: part(nz, nx)
+    real(kind=DEFAULT_PRECISION), intent(out) :: s(nz)
+    integer :: i, j, k
+    real(kind=DEFAULT_PRECISION) :: t
+    !$acc parallel loop collapse(2) default(present) private(t)
+    do i=xs, xe
+      do k=1, nz
+        t=0.0_DEFAULT_PRECISION
         !$acc loop seq
         do j=ys, ye
           t=t+a(k,j,i)
         end do
+        part(k,i)=t
+      end do
+    end do
+    !$acc parallel loop default(present) private(t)
+    do k=1, nz
+      t=0.0_DEFAULT_PRECISION
+      !$acc loop seq
+      do i=xs, xe
+        t=t+part(k,i)
       end do
       s(k)=t
     end do
-  end subroutine level_sums
+  end subroutine partial_sums
   ! ---------------------------------------------------------------------------------------------- th_advection
   !> vertical advection of the reference state and advection of mean baroclinicity (thadvection.F90). The
   !! original has no halo-column check, so all columns are updated, as there.
@@ -229,8 +287,8 @@ contains
     logical, intent(in) :: anelastic
     real(kind=DEFAULT_PRECISION), intent(in) :: fa, fb, fc, ugal, vgal
     real(kind=DEFAULT_PRECISION), intent(in), dimension(nz) :: tzc1, tzc2, dthref, thref
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(nz, ny, nx) :: u, v, w
-    real(kind=DEFAULT_PRECISION), intent(inout) :: sth(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: u, v, w
+    real(kind=FIELD_PRECISION), intent(inout) :: sth(nz, ny, nx)
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: sctmp1, sctmp2
 
@@ -252,4 +310,77 @@ contains
       end do
     end do
   end subroutine thadv_kernel
+  ! ---------------------------------------------------------------------------------------------- psrce
+  !> pressuresource.F90: source terms of p on the interior, and the boundary values cx*su (last column) and cy*sv
+  !! (last row) that go to the plus neighbours in x and y (tag 10). If the plus neighbour is this rank the kernel
+  !! writes them straight into psrce_recv_buffer_x/y (the original's local copy); else they are packed into send
+  !! buffers on the device and exchanged (receiving from neighbours(dim,2), as the original), before fftsolver.
+  subroutine gpu_psrce_timestep(current_state)
+    type(model_state_type), target, intent(inout) :: current_state
+    integer :: nz, ny, nx, ys, ye, xs, xe, me, nbx, nby
+    logical :: lx, ly
+
+    if (current_state%immersed%ib_enabled) call log_master_log(LOG_ERROR, "gpu_dyn psrce: no immersed boundaries")
+    call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
+    me=current_state%parallel%my_rank
+    lx=current_state%local_grid%neighbours(X_INDEX, 3) == me
+    ly=current_state%local_grid%neighbours(Y_INDEX, 3) == me
+    nbx=size(current_state%psrce_recv_buffer_x, 2); nby=size(current_state%psrce_recv_buffer_y, 2)
+    if (.not. allocated(psx)) then
+      allocate(psx(nz-1, nbx), psy(nz-1, nby))
+      !$acc enter data create(psx, psy)
+    end if
+    associate(vc => current_state%global_grid%configuration%vertical, &
+         hc => current_state%global_grid%configuration%horizontal)
+      if (lx .and. ly) then
+        call psrce_kernel(nz, ny, nx, ys, ye, xs, xe, hc%cx, hc%cy, vc%tzc1, vc%tzc2, current_state%su%data, &
+             current_state%sv%data, current_state%sw%data, current_state%p%data, current_state%psrce_recv_buffer_x, &
+             current_state%psrce_recv_buffer_y, nbx, nby)
+      else if (lx) then
+        call psrce_kernel(nz, ny, nx, ys, ye, xs, xe, hc%cx, hc%cy, vc%tzc1, vc%tzc2, current_state%su%data, &
+             current_state%sv%data, current_state%sw%data, current_state%p%data, current_state%psrce_recv_buffer_x, &
+             psy, nbx, nby)
+      else if (ly) then
+        call psrce_kernel(nz, ny, nx, ys, ye, xs, xe, hc%cx, hc%cy, vc%tzc1, vc%tzc2, current_state%su%data, &
+             current_state%sv%data, current_state%sw%data, current_state%p%data, psx, &
+             current_state%psrce_recv_buffer_y, nbx, nby)
+      else
+        call psrce_kernel(nz, ny, nx, ys, ye, xs, xe, hc%cx, hc%cy, vc%tzc1, vc%tzc2, current_state%su%data, &
+             current_state%sv%data, current_state%sw%data, current_state%p%data, psx, psy, nbx, nby)
+      end if
+    end associate
+    if (.not. lx) call psrce_send(current_state, psx, current_state%psrce_recv_buffer_x, (nz-1)*nbx, X_INDEX)
+    if (.not. ly) call psrce_send(current_state, psy, current_state%psrce_recv_buffer_y, (nz-1)*nby, Y_INDEX)
+  end subroutine gpu_psrce_timestep
+
+  subroutine psrce_send(current_state, sbuf, rbuf, n, dim)
+    type(model_state_type), target, intent(inout) :: current_state
+    integer, intent(in) :: n, dim
+    real(kind=DEFAULT_PRECISION), intent(inout) :: sbuf(n), rbuf(n)
+    call exchange_shift(current_state, sbuf, n, current_state%local_grid%neighbours(dim, 3), rbuf, n, &
+         current_state%local_grid%neighbours(dim, 2), 10)
+  end subroutine psrce_send
+
+  subroutine psrce_kernel(nz, ny, nx, ys, ye, xs, xe, cx, cy, tzc1, tzc2, su, sv, sw, p, bx, by, nbx, nby)
+    integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe, nbx, nby
+    real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy, tzc1(nz), tzc2(nz)
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: su, sv, sw
+    real(kind=DEFAULT_PRECISION), intent(inout) :: bx(nz-1, nbx), by(nz-1, nby)
+    real(kind=FIELD_PRECISION), intent(inout) :: p(nz, ny, nx)
+    integer :: i, j, k
+    !$acc parallel loop collapse(3) default(present)
+    do i=xs, xe
+      do j=ys, ye
+        do k=2, nz
+          p(k,j,i)=p(k,j,i)+4.0_DEFAULT_PRECISION*(tzc2(k)*sw(k,j,i)-tzc1(k)*sw(k-1,j,i))
+          p(k,j,i)=p(k,j,i)+cx*su(k,j,i)
+          p(k,j,i)=p(k,j,i)+cy*sv(k,j,i)
+          if (i > 3) p(k,j,i)=p(k,j,i)-cx*su(k,j,i-1)
+          if (i == xe) bx(k-1, j-2)=cx*su(k,j,i)
+          if (j > 3 .and. i > 3) p(k,j,i)=p(k,j,i)-cy*sv(k,j-1,i)
+          if (j == ye) by(k-1, i-2)=cy*sv(k,j,i)
+        end do
+      end do
+    end do
+  end subroutine psrce_kernel
 end module gpu_misc_mod

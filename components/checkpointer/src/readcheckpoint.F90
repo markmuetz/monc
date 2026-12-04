@@ -23,7 +23,7 @@ module checkpointer_read_checkpoint_mod
        OLZQBAR_ANONYMOUS_NAME, RAD_LAST_TIME_KEY, LAST_CFL_TIMESTEP_KEY, STH_LW_KEY, STH_SW_KEY, check_status, &
        remove_null_terminator_from_string, WUP, WDWN, TRACER_DIM_KEY, TRACER_KEY, ZTRACER_KEY, NTRACERS_KEY, NRADTRACERS_KEY, &
        NORMAL_STEP_KEY, RECONFIG_TIMESTEP_OFFSET_KEY
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use q_indices_mod, only : q_metadata_type, set_q_index, get_q_index, get_indices_descriptor, standard_q_names
   use tracers_mod, only : get_tracer_name, reinitialise_trajectories, get_tracer_options, trajectories_enabled
 
@@ -711,7 +711,7 @@ contains
     real, dimension(:), intent(inout), optional :: real_data_1d
     real(kind=DEFAULT_PRECISION), dimension(:), intent(inout), optional :: real_data_1d_double
     real(kind=DEFAULT_PRECISION), dimension(:,:), intent(inout), optional :: real_data_2d_double
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(inout), optional :: real_data_3d
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout), optional :: real_data_3d
     integer, dimension(:), intent(inout), optional :: integer_data_1d
     integer, dimension(:), intent(in), optional :: start, count, map
 

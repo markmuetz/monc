@@ -1,7 +1,7 @@
 !> Fourier space spectral filter. Adapted from fftsolver. It uses the pencil FFT
 !! module for 3D FFTs in pencil decomposition. These use FFTW for the actual FFT kernel.
 module filter_mod
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
   use state_mod, only : model_state_type
   use monc_component_mod, only : component_descriptor_type
@@ -23,7 +23,7 @@ module filter_mod
   logical :: v_filter_enabled     ! activate filter
   logical :: w_filter_enabled     ! activate filter
   logical :: th_filter_enabled     ! activate filter
-  real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: tmp_filt
+  real(kind=FIELD_PRECISION), dimension(:,:,:), allocatable :: tmp_filt
   real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: uf
   real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: vf
   real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: wf

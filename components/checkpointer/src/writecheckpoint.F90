@@ -3,7 +3,7 @@ module checkpointer_write_checkpoint_mod
 #ifndef TEST_MODE
   use netcdf, only : NF90_DOUBLE, NF90_REAL, NF90_INT, NF90_CHAR, NF90_GLOBAL, NF90_CLOBBER, NF90_NETCDF4, NF90_MPIIO, &
        NF90_COLLECTIVE, nf90_def_var, nf90_var_par_access, nf90_def_var_fill, nf90_put_att, nf90_create, nf90_put_var, &
-       nf90_def_dim, nf90_enddef, nf90_close, nf90_inq_dimid, nf90_inq_varid
+       nf90_def_dim, nf90_enddef, nf90_close, nf90_inq_dimid, nf90_inq_varid, nf90_open, NF90_WRITE
 #else
   use dummy_netcdf_mod, only : NF90_DOUBLE, NF90_REAL, NF90_INT, NF90_CHAR, NF90_GLOBAL, NF90_CLOBBER, NF90_NETCDF4, NF90_MPIIO, &
        nf90_def_var, nf90_put_att, nf90_create, nf90_put_var, nf90_def_dim, nf90_enddef, nf90_close
@@ -39,67 +39,108 @@ contains
   !> Will write out the current model state_mod into a NetCDF checkpoint file
   !! @param currentState The current model state_mod
   !! @param filename The filename of the NetCDF file that will be written
-  subroutine write_checkpoint_file(current_state, filename)
+  subroutine write_checkpoint_file(current_state, filename, sequential)
     type(model_state_type), intent(inout) :: current_state
     character(len=*), intent(in) :: filename
+    logical, intent(in), optional :: sequential
 
     integer :: ncid, z_dim_id, y_dim_id, x_dim_id, q_dim_id, x_id, y_id, z_id, th_id, p_id, time_id,&
          u_id, v_id, w_id, q_id, zu_id, zv_id, zw_id, zth_id, zq_id, timestep_id, ugal_id, &
          vgal_id, number_q_fields_id, string_dim_id, key_value_dim_id, options_id, q_indices_id, &
          dtm_id, dtm_new_id, absolute_new_dtm_id, tr_dim_id, tr_id, ztr_id, n_tracers_id, n_rad_tracers_id, &
          normal_step_id, rad_last_time_id, last_cfl_timestep_id, reconfig_timestep_offset_id
-    logical :: q_indices_declared
+    logical :: q_indices_declared, seq, par_vars
+    integer :: r, ierr
 
+    ! GPU port: sequential mode for NetCDF builds without parallel (MPI-IO) support. Rank 0 creates and defines the
+    ! file and writes the global data and its own slab; then each other rank in turn opens it and writes its slab.
+    seq=.false.
+    if (present(sequential)) seq=sequential
+    par_vars=current_state%parallel%processes .gt. 1 .and. .not. seq
+    u_id=-1; v_id=-1; w_id=-1; zu_id=-1; zv_id=-1; zw_id=-1; th_id=-1; zth_id=-1; q_id=-1; zq_id=-1
+    p_id=-1; tr_id=-1; ztr_id=-1
+    !$acc wait
+
+    do r=0, merge(current_state%parallel%processes-1, 0, seq)
+      if (seq) then
+        if (r .gt. 0) call mpi_barrier(current_state%parallel%monc_communicator, ierr)
+        if (current_state%parallel%my_rank .ne. r) cycle
+        if (r .gt. 0) then
+          call check_status(nf90_open(filename, NF90_WRITE, ncid))
+          call inquire_field_ids(ncid, u_id, v_id, w_id, zu_id, zv_id, zw_id, th_id, zth_id, q_id, zq_id, p_id, tr_id, ztr_id)
+          call write_out_all_fields(current_state, ncid, u_id, v_id, w_id, zu_id, zv_id, zw_id, th_id, zth_id, q_id, zq_id, &
+               p_id, tr_id, ztr_id)
+          call check_status(nf90_close(ncid))
+          cycle
+        end if
+        call check_status(nf90_create(filename, ior(NF90_NETCDF4, NF90_CLOBBER), ncid))
+      else
 #ifdef SINGLE_MONC_DO_SEQUENTIAL_NETCDF
-    if (current_state%parallel%processes .gt. 1) then
-      call check_status(nf90_create(filename, ior(NF90_NETCDF4, NF90_MPIIO), ncid, &
-           comm = current_state%parallel%monc_communicator, info = MPI_INFO_NULL))
-    else
-      call check_status(nf90_create(filename, NF90_CLOBBER, ncid))
-    end if
+        if (current_state%parallel%processes .gt. 1) then
+          call check_status(nf90_create(filename, ior(NF90_NETCDF4, NF90_MPIIO), ncid, &
+               comm = current_state%parallel%monc_communicator, info = MPI_INFO_NULL))
+        else
+          call check_status(nf90_create(filename, NF90_CLOBBER, ncid))
+        end if
 #else
-    call check_status(nf90_create(filename, ior(NF90_NETCDF4, NF90_MPIIO), ncid, &
-         comm = current_state%parallel%monc_communicator, info = MPI_INFO_NULL))
+        call check_status(nf90_create(filename, ior(NF90_NETCDF4, NF90_MPIIO), ncid, &
+             comm = current_state%parallel%monc_communicator, info = MPI_INFO_NULL))
 #endif
-    call write_out_global_attributes(ncid)
-    call define_grid_dimensions(current_state, ncid, z_dim_id, y_dim_id, x_dim_id)    
-    if (current_state%number_q_fields .gt. 0) call define_q_field_dimension(current_state, ncid, q_dim_id)
-    if (current_state%n_tracers .gt. 0) call define_tr_field_dimension(current_state, ncid, tr_dim_id)
+      end if
+      call write_out_global_attributes(ncid)
+      call define_grid_dimensions(current_state, ncid, z_dim_id, y_dim_id, x_dim_id)
+      if (current_state%number_q_fields .gt. 0) call define_q_field_dimension(current_state, ncid, q_dim_id)
+      if (current_state%n_tracers .gt. 0) call define_tr_field_dimension(current_state, ncid, tr_dim_id)
 
-    call define_options_variable(current_state, ncid, string_dim_id, key_value_dim_id, options_id)
-    q_indices_declared=define_q_indices_variable(ncid, string_dim_id, key_value_dim_id, q_indices_id)
-    call define_grid_variables(current_state, ncid)
-    call define_mean_fields(current_state, ncid)
-    if (current_state%number_q_fields .gt. 0) call define_q_variable(ncid, current_state%parallel%processes .gt. 1, &
-         q_dim_id, z_dim_id, y_dim_id, x_dim_id, q_id, zq_id)
-    if (current_state%n_tracers .gt. 0) call define_tr_variable(ncid, current_state%parallel%processes .gt. 1, &
-         tr_dim_id, z_dim_id, y_dim_id, x_dim_id, tr_id, ztr_id)
-    call define_prognostic_variables(current_state, current_state%parallel%processes .gt. 1, ncid, z_dim_id, y_dim_id, &
-         x_dim_id, u_id, v_id, w_id, th_id, p_id, zu_id, zv_id, zw_id, zth_id)
-    call define_misc_variables(ncid, timestep_id, time_id, ugal_id, vgal_id, number_q_fields_id, &
-         dtm_id, dtm_new_id, absolute_new_dtm_id, n_tracers_id, n_rad_tracers_id, normal_step_id, &
-         rad_last_time_id, last_cfl_timestep_id, reconfig_timestep_offset_id)
+      call define_options_variable(current_state, ncid, string_dim_id, key_value_dim_id, options_id)
+      q_indices_declared=define_q_indices_variable(ncid, string_dim_id, key_value_dim_id, q_indices_id)
+      call define_grid_variables(current_state, ncid)
+      call define_mean_fields(current_state, ncid)
+      if (current_state%number_q_fields .gt. 0) call define_q_variable(ncid, par_vars, &
+           q_dim_id, z_dim_id, y_dim_id, x_dim_id, q_id, zq_id)
+      if (current_state%n_tracers .gt. 0) call define_tr_variable(ncid, par_vars, &
+           tr_dim_id, z_dim_id, y_dim_id, x_dim_id, tr_id, ztr_id)
+      call define_prognostic_variables(current_state, par_vars, ncid, z_dim_id, y_dim_id, &
+           x_dim_id, u_id, v_id, w_id, th_id, p_id, zu_id, zv_id, zw_id, zth_id)
+      call define_misc_variables(ncid, timestep_id, time_id, ugal_id, vgal_id, number_q_fields_id, &
+           dtm_id, dtm_new_id, absolute_new_dtm_id, n_tracers_id, n_rad_tracers_id, normal_step_id, &
+           rad_last_time_id, last_cfl_timestep_id, reconfig_timestep_offset_id)
+      call define_pdf_fields(current_state, ncid)
 
-    call check_status(nf90_enddef(ncid))
+      call check_status(nf90_enddef(ncid))
 
-    if (current_state%parallel%my_rank==0) call write_out_grid(ncid, current_state%global_grid)
-    if (current_state%parallel%my_rank==0) call write_out_mean_fields(ncid, current_state%global_grid)
-    call write_out_all_fields(current_state, ncid, u_id, v_id, w_id, zu_id, zv_id, zw_id, th_id, zth_id, q_id, zq_id, &
-      p_id, tr_id, ztr_id)
-    if (current_state%parallel%my_rank==0) then
-      call write_out_options(current_state, ncid, options_id)
-      if (q_indices_declared) call write_out_q_indices(ncid, q_indices_id)
-      call write_out_misc_variables(current_state, ncid, timestep_id, time_id, &
-           ugal_id, vgal_id, number_q_fields_id, dtm_id, dtm_new_id, absolute_new_dtm_id, n_tracers_id, n_rad_tracers_id, &
-           normal_step_id, rad_last_time_id, last_cfl_timestep_id, reconfig_timestep_offset_id)
-    end if
+      if (current_state%parallel%my_rank==0) call write_out_grid(ncid, current_state%global_grid)
+      if (current_state%parallel%my_rank==0) call write_out_mean_fields(ncid, current_state%global_grid)
+      call write_out_all_fields(current_state, ncid, u_id, v_id, w_id, zu_id, zv_id, zw_id, th_id, zth_id, q_id, zq_id, &
+        p_id, tr_id, ztr_id)
+      if (current_state%parallel%my_rank==0) then
+        call write_out_options(current_state, ncid, options_id)
+        if (q_indices_declared) call write_out_q_indices(ncid, q_indices_id)
+        call write_out_misc_variables(current_state, ncid, timestep_id, time_id, &
+             ugal_id, vgal_id, number_q_fields_id, dtm_id, dtm_new_id, absolute_new_dtm_id, n_tracers_id, n_rad_tracers_id, &
+             normal_step_id, rad_last_time_id, last_cfl_timestep_id, reconfig_timestep_offset_id)
+      end if
 
-    !> writeout pdf fields in checkpoint file
-    call define_pdf_fields(current_state, ncid)
-    if (current_state%parallel%my_rank==0) call write_out_pdf_fields(ncid, current_state%global_grid)
+      !> writeout pdf fields in checkpoint file
+      if (current_state%parallel%my_rank==0) call write_out_pdf_fields(ncid, current_state%global_grid)
 
-    call check_status(nf90_close(ncid))
+      call check_status(nf90_close(ncid))
+    end do
   end subroutine write_checkpoint_file
+
+  !> Looks up the field variable ids in an existing checkpoint file (sequential mode, ranks > 0)
+  subroutine inquire_field_ids(ncid, u_id, v_id, w_id, zu_id, zv_id, zw_id, th_id, zth_id, q_id, zq_id, p_id, tr_id, ztr_id)
+    integer, intent(in) :: ncid
+    integer, intent(inout) :: u_id, v_id, w_id, zu_id, zv_id, zw_id, th_id, zth_id, q_id, zq_id, p_id, tr_id, ztr_id
+    integer :: st
+    st=nf90_inq_varid(ncid, U_KEY, u_id); st=nf90_inq_varid(ncid, ZU_KEY, zu_id)
+    st=nf90_inq_varid(ncid, V_KEY, v_id); st=nf90_inq_varid(ncid, ZV_KEY, zv_id)
+    st=nf90_inq_varid(ncid, W_KEY, w_id); st=nf90_inq_varid(ncid, ZW_KEY, zw_id)
+    st=nf90_inq_varid(ncid, TH_KEY, th_id); st=nf90_inq_varid(ncid, ZTH_KEY, zth_id)
+    st=nf90_inq_varid(ncid, Q_KEY, q_id); st=nf90_inq_varid(ncid, ZQ_KEY, zq_id)
+    st=nf90_inq_varid(ncid, P_KEY, p_id)
+    st=nf90_inq_varid(ncid, TRACER_KEY, tr_id); st=nf90_inq_varid(ncid, ZTRACER_KEY, ztr_id)
+  end subroutine inquire_field_ids
 
   !> Writes out global attributes into the checkpoint
   !! @param ncid NetCDF file id

@@ -22,10 +22,17 @@ module datadefn_mod
 
   !< Default precision which is used for prognostic data and calculations
   integer, public, parameter :: DEFAULT_PRECISION = DOUBLE_PRECISION 
+  !< Precision of the 3D field data (prognostic_field_type%data: prognostics, z-fields, sources, p, coefficients).
+  !< -DMONC_MIXED: single precision storage; arithmetic on it stays in DEFAULT_PRECISION (double) by promotion.
+#ifdef MONC_MIXED
+  integer, public, parameter :: FIELD_PRECISION = SINGLE_PRECISION
+#else
+  integer, public, parameter :: FIELD_PRECISION = DEFAULT_PRECISION
+#endif
   !< Solver precision is used in the interative solver
   integer, public, parameter :: SOLVER_PRECISION = DOUBLE_PRECISION 
   !< MPI communication type which we use for the prognostic and calculation data
-  integer, public :: PRECISION_TYPE, SINGLE_PRECISION_TYPE, DOUBLE_PRECISION_TYPE
+  integer, public :: PRECISION_TYPE, SINGLE_PRECISION_TYPE, DOUBLE_PRECISION_TYPE, FIELD_PRECISION_TYPE
 
 
   ! Configuration precision toggle
@@ -48,6 +55,11 @@ contains
   !> Initialise single and double precision type for use of mixed precision, e.g
   !> in the iterative solver
     SINGLE_PRECISION_TYPE = MPI_REAL
+    if (FIELD_PRECISION .eq. DOUBLE_PRECISION) then
+      FIELD_PRECISION_TYPE = MPI_DOUBLE_PRECISION
+    else
+      FIELD_PRECISION_TYPE = MPI_REAL
+    endif
     DOUBLE_PRECISION_TYPE = MPI_DOUBLE_PRECISION
 
   !> Record the expected configuration precision for verification

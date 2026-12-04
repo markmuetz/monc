@@ -7,7 +7,7 @@
 module stencil_mod
   use prognostics_mod, only : prognostic_field_type, prognostic_field_ptr_type, get_field_interpolation_index
   use grids_mod, only : local_grid_type, X_INDEX, Y_INDEX, Z_INDEX
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   implicit none
 
 #ifndef TEST_MODE
@@ -149,7 +149,7 @@ contains
     integer, intent(in) :: j,i
     logical, dimension(3) :: interpolate_in_dimension
     type(prognostic_field_ptr_type), intent(inout) :: field
-    real(kind=DEFAULT_PRECISION), dimension(:), intent(inout) :: column_stencil_values
+    real(kind=FIELD_PRECISION), dimension(:), intent(inout) :: column_stencil_values
 
     integer :: k, y_interpol, x_interpol
 

@@ -1,7 +1,7 @@
 !> Pressure solver which uses a tridiagonal algorithm operating on the pressure terms in Fourier space. It uses the pencil FFT
 !! module for 3D FFTs in pencil decomposition. These use FFTW for the actual FFT kernel.
 module fftsolver_mod
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
   use state_mod, only : model_state_type
   use monc_component_mod, only : component_descriptor_type
@@ -13,6 +13,9 @@ module fftsolver_mod
   use logging_mod, only : LOG_ERROR, log_master_log
   use mpi, only : MPI_REQUEST_NULL, MPI_STATUSES_IGNORE
   use optionsdatabase_mod, only : options_get_integer, options_get_logical, options_get_real
+#ifdef MONC_GPU_FFT
+  use fftsolver_gpu_mod, only : fftsolver_gpu_init, fftsolver_gpu_solve, fftsolver_gpu_finalise
+#endif
   implicit none
 
 #ifndef TEST_MODE
@@ -27,7 +30,7 @@ module fftsolver_mod
 
   ! filter for immersed boundary
   logical :: filter_enabled     ! activate filter
-  real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: tmp_filt
+  real(kind=FIELD_PRECISION), dimension(:,:,:), allocatable :: tmp_filt
   real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: pf
   real(kind=DEFAULT_PRECISION), dimension(:,:), allocatable :: filter_coefs
   integer :: kmax
@@ -62,6 +65,30 @@ contains
     end if 
 
     PI=4.0_DEFAULT_PRECISION*atan(1.0_DEFAULT_PRECISION)
+
+#ifdef MONC_GPU_FFT
+    ! GPU solver (fftsolver_gpu_mod): replaces the pencil FFTs and the tridiagonal solve. The psrce completion and
+    ! the halo swap of p stay here. The immersed-boundary pressure filter is not supported on this path.
+    if (current_state%immersed%ib_enabled) then
+      if (options_get_logical(current_state%options_database, "filter_enabled")) then
+        if (options_get_logical(current_state%options_database, "p_filter_enabled")) &
+             call log_master_log(LOG_ERROR, "fftsolver: the p filter is not supported by the GPU FFT solver")
+      end if
+    end if
+    call init_halo_communication(current_state, get_single_field_per_halo_cell, halo_swap_state, 1, .false.)
+    call fftsolver_gpu_init(current_state%global_grid%size(X_INDEX), current_state%global_grid%size(Y_INDEX), &
+         current_state%global_grid%size(Z_INDEX), current_state%global_grid%configuration%horizontal%dx, &
+         current_state%global_grid%configuration%horizontal%dy, current_state%global_grid%configuration%vertical%cza, &
+         current_state%global_grid%configuration%vertical%czb, current_state%global_grid%configuration%vertical%czg, &
+         current_state%global_grid%configuration%vertical%czh, current_state%local_grid%start(Y_INDEX), &
+         current_state%local_grid%size(Y_INDEX), current_state%local_grid%start(X_INDEX), &
+         current_state%local_grid%size(X_INDEX), current_state%parallel%monc_communicator)
+    current_state%psrce_x_hs_send_request=MPI_REQUEST_NULL
+    current_state%psrce_y_hs_send_request=MPI_REQUEST_NULL
+    current_state%psrce_x_hs_recv_request=MPI_REQUEST_NULL
+    current_state%psrce_y_hs_recv_request=MPI_REQUEST_NULL
+    return
+#endif
 
     fourier_space_sizes=initialise_pencil_fft(current_state, my_y_start, my_x_start)
 
@@ -139,6 +166,17 @@ contains
     call complete_psrce_calculation(current_state, current_state%local_grid%halo_size(Y_INDEX), &
          current_state%local_grid%halo_size(X_INDEX))
 
+#ifdef MONC_GPU_FFT
+    ! p%data: copied in/out unless already present on the device (then the device copy is used as is)
+    !$acc data copy(current_state%p%data)
+    call fftsolver_gpu_solve(current_state%p%data, current_state%local_grid%halo_size(Y_INDEX), &
+         current_state%local_grid%halo_size(X_INDEX))
+    !$acc end data
+    call blocking_halo_swap(current_state, halo_swap_state, copy_p_to_halo_buffer, &
+         perform_local_data_copy_for_p, copy_halo_buffer_to_p)
+    return
+#endif
+
 #ifdef FFT_TEST_MODE
     current_state%p%data=real(current_state%parallel%my_rank, kind=8) + 1.d0
 #endif
@@ -201,6 +239,10 @@ contains
   subroutine finalisation_callback(current_state)
     type(model_state_type), target, intent(inout) :: current_state
 
+#ifdef MONC_GPU_FFT
+    call fftsolver_gpu_finalise()
+    return
+#endif
     call finalise_pencil_fft(current_state%parallel%monc_communicator)
     deallocate(pt)
     if (allocated(cos_x)) deallocate(cos_x)

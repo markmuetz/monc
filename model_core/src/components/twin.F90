@@ -10,7 +10,7 @@
 !!   TWIN <step> <component> <field> maxabs=<max|cpu-gpu|> ref=<max|cpu|> rel=<maxabs/ref> ndiff=<points differing>
 !! and a summary line "TWIN <step> <component> nfields_diff=<n> worst_rel=<r>".
 module twin_mod
-  use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH
+  use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH, FIELD_PRECISION
   use state_mod, only : model_state_type
   use prognostics_mod, only : prognostic_field_type
   use collections_mod, only : hashmap_type
@@ -156,14 +156,16 @@ contains
   end subroutine cmp_field
 
   subroutine cmp_3d(a, b, field)
-    real(kind=DEFAULT_PRECISION), dimension(:,:,:), intent(in) :: a, b
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: b
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: a
     character(len=*), intent(in) :: field
     if (any(shape(a) /= shape(b))) then
       if (do_print) print *, "TWIN ", cur_step, trim(cur_name), " ", trim(field), " shape differs"
       nfields_diff=nfields_diff+1
       return
     end if
-    call report(field, maxval(abs(a-b)), maxval(abs(a)), count(a /= b))
+    call report(field, real(maxval(abs(a-b)), kind=DEFAULT_PRECISION), real(maxval(abs(a)), kind=DEFAULT_PRECISION), &
+         count(a /= b))
   end subroutine cmp_3d
 
   subroutine cmp_2d(a, b, field)

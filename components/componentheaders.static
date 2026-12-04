@@ -56,3 +56,4 @@ use pdf_analysis_mod, only : pdf_analysis_get_descriptor
 use tracers_mod, only: tracers_get_descriptor
 use gpudyn_mod, only : gpudyn_get_descriptor
 use snapshot_mod, only : snapshot_get_descriptor
+use diag_writer_mod, only : diag_writer_get_descriptor

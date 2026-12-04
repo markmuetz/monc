@@ -1,13 +1,15 @@
 !> Whole-field (OpenACC) versions of viscosity and diffusion, point by point over the interior. The point bodies are
 !! generated from viscosity.F90 and diffusion.F90 (gen/gen_viscdiff.py), so the arithmetic is the original's. The
 !! stresses at k-1 and k+1 that a point needs are recomputed there (tau_at), not stored. The halo swaps of vis and
-!! diff coefficients started by smagorinsky are completed on the host first, as the originals do.
+!! diff coefficients: one rank, smagorinsky's flagged swap is a device fill here; several ranks, the GPU smagorinsky
+!! has already exchanged them, and a swap still in progress (CPU smagorinsky) is completed with the original host code.
 module gpu_viscdiff_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING
-  use datadefn_mod, only : DEFAULT_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use logging_mod, only : LOG_ERROR, log_master_log
-  use halo_communication_mod, only : complete_nonblocking_halo_swap
   use gpu_pointwise_mod, only : grid_dims
+  use gpu_halo_mod, only : halo_exchange, single_rank
+  use halo_communication_mod, only : complete_nonblocking_halo_swap
   use viscosity_mod, only : perform_local_data_copy_for_vis, copy_halo_buffer_to_vis, copy_halo_buffer_to_vis_corners
   use diffusion_mod, only : perform_local_data_copy_for_diff, copy_halo_buffer_to_diff, &
        copy_halo_buffer_to_diff_corners
@@ -26,9 +28,15 @@ contains
     integer :: nz, ny, nx, ys, ye, xs, xe
 
     if (.not. current_state%use_viscosity_and_diffusion) return
-    if (current_state%viscosity_halo_swap_state%swap_in_progress) &
-         call complete_nonblocking_halo_swap(current_state, current_state%viscosity_halo_swap_state, &
-         perform_local_data_copy_for_vis, copy_halo_buffer_to_vis, copy_halo_buffer_to_vis_corners)
+    if (current_state%viscosity_halo_swap_state%swap_in_progress) then
+      if (single_rank(current_state)) then
+        call halo_exchange(current_state, current_state%vis_coefficient%data, 2, .true.)
+        current_state%viscosity_halo_swap_state%swap_in_progress=.false.
+      else
+        call complete_nonblocking_halo_swap(current_state, current_state%viscosity_halo_swap_state, &
+             perform_local_data_copy_for_vis, copy_halo_buffer_to_vis, copy_halo_buffer_to_vis_corners)
+      end if
+    end if
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     associate(vc => current_state%global_grid%configuration%vertical, &
          hc => current_state%global_grid%configuration%horizontal)
@@ -48,10 +56,10 @@ contains
   !! tau11p1 whatever the stepping
   subroutine viscosity_kernel(nz, ny, nx, ys, ye, xs, xe, zu, zv, zw, czu, vis, rhon, rho, rdz, rdzn, cx, cy, su, sv, sw)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(nz, ny, nx) :: zu, zv, zw, czu, vis
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: zu, zv, zw, czu, vis
     real(kind=DEFAULT_PRECISION), intent(in), dimension(nz) :: rhon, rho, rdz, rdzn
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(nz, ny, nx) :: su, sv, sw
+    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: su, sv, sw
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: a12, a12_ym1, a12m1, a11, a22, a22_yp1, a33, a11p1, a13, a13m1, a23, a23_ym1, &
          b12, b12_ym1, b12m1, b11, b22, b22_yp1, b33, b11p1, b13, b13m1, b23, b23_ym1, &
@@ -82,7 +90,7 @@ contains
        t12, t12_ym1, t12m1, t11, t22, t22_yp1, t33, t11p1, t13, t13m1, t23, t23_ym1)
     !$acc routine seq
     integer, intent(in) :: k, j, i, nz, ny, nx
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(nz, ny, nx) :: zu, zv, zw, czu, vis
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: zu, zv, zw, czu, vis
     real(kind=DEFAULT_PRECISION), intent(in), dimension(nz) :: rhon, rho, rdz, rdzn
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     real(kind=DEFAULT_PRECISION), intent(out) :: t12, t12_ym1, t12m1, t11, t22, t22_yp1, t33, t11p1, t13, t13m1, &
@@ -98,9 +106,15 @@ contains
 
     if (.not. current_state%use_viscosity_and_diffusion) return
     if (current_state%n_radioactive_tracers > 0) call log_master_log(LOG_ERROR, "gpu_dyn diffusion: no tracers")
-    if (current_state%diffusion_halo_swap_state%swap_in_progress) &
-         call complete_nonblocking_halo_swap(current_state, current_state%diffusion_halo_swap_state, &
-         perform_local_data_copy_for_diff, copy_halo_buffer_to_diff, copy_halo_buffer_to_diff_corners)
+    if (current_state%diffusion_halo_swap_state%swap_in_progress) then
+      if (single_rank(current_state)) then
+        call halo_exchange(current_state, current_state%diff_coefficient%data, 2, .true.)
+        current_state%diffusion_halo_swap_state%swap_in_progress=.false.
+      else
+        call complete_nonblocking_halo_swap(current_state, current_state%diffusion_halo_swap_state, &
+             perform_local_data_copy_for_diff, copy_halo_buffer_to_diff, copy_halo_buffer_to_diff_corners)
+      end if
+    end if
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     associate(vc => current_state%global_grid%configuration%vertical, &
          hc => current_state%global_grid%configuration%horizontal)
@@ -118,11 +132,11 @@ contains
   !> general_diffusion for one field; anelastic adds perform_th_diffusion's reference-profile adjustment (theta)
   subroutine diffusion_kernel(nz, ny, nx, ys, ye, xs, xe, f, diff, cza, czb, dthref, cx2, cy2, anelastic_th, s)
     integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
-    real(kind=DEFAULT_PRECISION), intent(in), dimension(nz, ny, nx) :: f, diff
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: f, diff
     real(kind=DEFAULT_PRECISION), intent(in), dimension(nz) :: cza, czb, dthref
     real(kind=DEFAULT_PRECISION), intent(in) :: cx2, cy2
     logical, intent(in) :: anelastic_th
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(nz, ny, nx) :: s
+    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: s
     integer :: i, j, k
     real(kind=DEFAULT_PRECISION) :: term, adjustment
 

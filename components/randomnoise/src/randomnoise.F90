@@ -41,6 +41,8 @@ contains
     type(model_state_type), target, intent(inout) :: current_state
 
     integer, dimension(MAX_SIZE_SEED_ARRAY) :: iranseed
+    character(len=32) :: seed_offset_str
+    integer :: seed_offset, seed_status
     real(kind=DEFAULT_PRECISION) :: random_num
 
     integer :: nq_rand   ! The number of q fields to add noise to
@@ -78,6 +80,14 @@ contains
     ! Initialise random seed to be different in every MONC
     !  This is overwritten if l_rand_bit_reproducible=.true.
     iranseed = I_SEED + current_state%parallel%my_rank
+    ! Ensemble members: MONC_SEED_OFFSET (environment variable, integer) shifts the per-rank seed
+    seed_offset = 0
+    call get_environment_variable("MONC_SEED_OFFSET", seed_offset_str, status=seed_status)
+    if (seed_status == 0) then
+      read(seed_offset_str, *, iostat=seed_status) seed_offset
+      if (seed_status == 0) iranseed = iranseed + 1000 * seed_offset
+      if (seed_status /= 0) seed_offset = 0
+    end if
     call random_seed(put = iranseed)
 
     if (l_rand_pl_q) then
@@ -109,7 +119,7 @@ contains
 
       ! Cycle through all points in the global grid, record if on the local grid
       if (l_rand_bit_reproducible) then
-        iranseed(:) = THETA_SEED
+        iranseed(:) = THETA_SEED + 1000 * seed_offset
         call random_seed(put = iranseed)
         do i=1, current_state%global_grid%size(X_INDEX)
           iloc = i - current_state%local_grid%start(X_INDEX) + current_state%local_grid%halo_size(X_INDEX) + 1
@@ -179,7 +189,7 @@ contains
 
         ! Cycle through all points in the global grid, record if on the local grid
         if (l_rand_bit_reproducible) then
-          iranseed(:) = Q_SEED/n
+          iranseed(:) = Q_SEED/n + 1000 * seed_offset
           call random_seed(put = iranseed)
           do i=1, current_state%global_grid%size(X_INDEX)
             iloc = i - current_state%local_grid%start(X_INDEX) + current_state%local_grid%halo_size(X_INDEX) + 1
@@ -240,7 +250,7 @@ contains
 
       ! Cycle through all points in the global grid, record if on the local grid
       if (l_rand_bit_reproducible) then
-        iranseed(:) = W_SEED
+        iranseed(:) = W_SEED + 1000 * seed_offset
         call random_seed(put = iranseed)
         do i=1, current_state%global_grid%size(X_INDEX)
           iloc = i - current_state%local_grid%start(X_INDEX) + current_state%local_grid%halo_size(X_INDEX) + 1
