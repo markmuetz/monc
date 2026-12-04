@@ -15,6 +15,7 @@ module fftsolver_mod
   use optionsdatabase_mod, only : options_get_integer, options_get_logical, options_get_real
 #ifdef MONC_GPU_FFT
   use fftsolver_gpu_mod, only : fftsolver_gpu_init, fftsolver_gpu_solve, fftsolver_gpu_finalise
+  use gpu_device_mod, only : gpu_select_device
 #endif
   implicit none
 
@@ -76,6 +77,8 @@ contains
       end if
     end if
     call init_halo_communication(current_state, get_single_field_per_halo_cell, halo_swap_state, 1, .false.)
+    ! this rank's GPU must be selected before any device allocation (gpu_dyn is initialised after fftsolver)
+    call gpu_select_device(current_state)
     call fftsolver_gpu_init(current_state%global_grid%size(X_INDEX), current_state%global_grid%size(Y_INDEX), &
          current_state%global_grid%size(Z_INDEX), current_state%global_grid%configuration%horizontal%dx, &
          current_state%global_grid%configuration%horizontal%dy, current_state%global_grid%configuration%vertical%cza, &

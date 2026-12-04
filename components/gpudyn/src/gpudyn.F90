@@ -18,6 +18,7 @@ module gpudyn_mod
   use gpu_tvdadvection_mod, only : gpu_tvdadvection_timestep
   use gpu_halo_mod, only : gpu_haloswapper_timestep
   use gpu_fft_mod, only : gpu_fft_available, gpu_fftsolver_timestep
+  use gpu_device_mod, only : gpu_select_device
   implicit none
 
 #ifndef TEST_MODE
@@ -37,7 +38,7 @@ contains
     type(model_state_type), target, intent(inout) :: current_state
     type(kernel_entry_type) :: e
 
-    call select_device(current_state)
+    call gpu_select_device(current_state)
     e%name="swap_smooth"; e%ptr => gpu_swapsmooth_timestep; call register_whole_kernel(e)
     e%name="clearsourceterms"; e%ptr => gpu_clearsourceterms_timestep; call register_whole_kernel(e)
     e%name="buoyancy"; e%ptr => gpu_buoyancy_timestep; call register_whole_kernel(e)
@@ -64,27 +65,4 @@ contains
     end if
   end subroutine initialisation_callback
 
-  !> One GPU per MONC rank: device = node-local rank mod number of devices (CM1 pattern)
-  subroutine select_device(current_state)
-#ifdef _OPENACC
-    use openacc
-    use mpi
-#endif
-    type(model_state_type), target, intent(inout) :: current_state
-#ifdef _OPENACC
-    integer :: local_comm, local_rank, ndev, ierr
-
-    call mpi_comm_split_type(current_state%parallel%monc_communicator, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &
-         local_comm, ierr)
-    call mpi_comm_rank(local_comm, local_rank, ierr)
-    call mpi_comm_free(local_comm, ierr)
-    ndev=acc_get_num_devices(acc_device_nvidia)
-    if (ndev > 0) then
-      call acc_set_device_num(mod(local_rank, ndev), acc_device_nvidia)
-      call acc_init(acc_device_nvidia)
-      print "(a,i4,a,i3,a,i3)", "gpu_dyn: MONC rank ", current_state%parallel%my_rank, " -> device ", &
-           mod(local_rank, ndev), " of ", ndev
-    end if
-#endif
-  end subroutine select_device
 end module gpudyn_mod

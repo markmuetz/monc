@@ -64,7 +64,11 @@ module fftsolver_gpu_mod
   ! alltoallv counts/displacements (in reals; complex counted as 2 reals)
   integer, allocatable :: sc_a(:), sd_a(:), rc_a(:), rd_a(:)   ! block -> z-slab (real)
   integer, allocatable :: sc_b(:), sd_b(:), rc_b(:), rd_b(:)   ! z-slab spectrum -> mode slab (complex as 2 reals)
-  real(dp), allocatable :: sbuf(:), rbuf(:)
+  ! alltoallv buffers in plain device memory (cudaMalloc), not managed memory: MONC is built with mem:managed, and
+  ! MPI (UCX) on managed buffers moves them by page migration and host copies (128^2 on 2 GPUs: ~100 ms per
+  ! alltoallv, the pack kernels ~5 ms each from page faults). In OpenACC regions device arrays count as present.
+  real(dp), device, allocatable :: sbuf(:), rbuf(:)
+  real(dp), pinned, allocatable :: hsbuf(:), hrbuf(:)   ! host copies for the host-staged path
   integer :: mpi_path = 0   ! 0 = CUDA-aware device buffers, 1 = host-staged buffers
   ! Single GPU only: direct = cuFFT reads/writes p's interior in place with strides (no transpose kernels);
   ! the half spectrum is then over y: modes (nky, nx), m = iky + (ikx-1)*nky.
@@ -311,8 +315,8 @@ contains
     !$acc exit data delete(rwork, cwork, b1w, czav, czbv, czgv)
     deallocate(rwork, cwork, b1w, czav, czbv, czgv)
     if (allocated(mwork)) then
-      !$acc exit data delete(mwork, sbuf, rbuf)
-      deallocate(mwork, sbuf, rbuf, sc_a, sd_a, rc_a, rd_a, sc_b, sd_b, rc_b, rd_b)
+      !$acc exit data delete(mwork)
+      deallocate(mwork, sbuf, rbuf, hsbuf, hrbuf, sc_a, sd_a, rc_a, rd_a, sc_b, sd_b, rc_b, rd_b)
     end if
     deallocate(blk_y0, blk_ny, blk_x0, blk_nx, slab_z0, slab_nz, mode_m0, mode_nm)
   end subroutine fftsolver_gpu_finalise
@@ -416,8 +420,7 @@ contains
       sd_b(r) = sd_b(r-1) + sc_b(r-1); rd_b(r) = rd_b(r-1) + rc_b(r-1)
     end do
     n = max(sum(sc_a), sum(rc_a), sum(sc_b), sum(rc_b))
-    allocate(sbuf(n), rbuf(n))
-    !$acc enter data create(sbuf, rbuf)
+    allocate(sbuf(n), rbuf(n), hsbuf(n), hrbuf(n))
   end subroutine setup_alltoall
 
   !> alltoallv on the device buffers sbuf -> rbuf (separate buffers, not in place)
@@ -428,14 +431,12 @@ contains
     ! the host) reads sbuf, and before rbuf is reused.
     istat = cudaStreamSynchronize(acc_get_cuda_stream(acc_async_sync))
     if (mpi_path == 0) then
-      !$acc host_data use_device(sbuf, rbuf)
       call mpi_alltoallv(sbuf, sc, sd, MPI_DOUBLE_PRECISION, rbuf, rc, rd, MPI_DOUBLE_PRECISION, comm, ierr)
-      !$acc end host_data
     else
       ns = sum(sc); nr = sum(rc)
-      !$acc update self(sbuf(1:ns))
-      call mpi_alltoallv(sbuf, sc, sd, MPI_DOUBLE_PRECISION, rbuf, rc, rd, MPI_DOUBLE_PRECISION, comm, ierr)
-      !$acc update device(rbuf(1:nr))
+      hsbuf(1:ns) = sbuf(1:ns)
+      call mpi_alltoallv(hsbuf, sc, sd, MPI_DOUBLE_PRECISION, hrbuf, rc, rd, MPI_DOUBLE_PRECISION, comm, ierr)
+      rbuf(1:nr) = hrbuf(1:nr)
     end if
   end subroutine exchange
 
@@ -447,7 +448,7 @@ contains
     lnyl = nyl; lnxl = nxl; lnzs = nzs
     do r = 0, nranks-1
       off = sd_a(r); kz0 = slab_z0(r); knz = slab_nz(r)
-      !$acc parallel loop collapse(3) present(p, sbuf)
+      !$acc parallel loop collapse(3) present(p)
       do i = 1, lnxl
         do j = 1, lnyl
           do k = 1, knz
@@ -459,7 +460,7 @@ contains
     call exchange(sc_a, sd_a, rc_a, rd_a)
     do r = 0, nranks-1
       off = rd_a(r); ry0 = blk_y0(r); rny = blk_ny(r); rx0 = blk_x0(r); rnx = blk_nx(r)
-      !$acc host_data use_device(rbuf, rwork)
+      !$acc host_data use_device(rwork)
       call transpose_to_xfast(rbuf(off+1), rwork, lnzs, rny, nx, ny, lnzs, rny, rnx, 0, 0, ry0-1, rx0-1, &
            acc_get_cuda_stream(acc_async_sync))
       !$acc end host_data
@@ -477,7 +478,7 @@ contains
     ! reverse of block_to_slab_mpi: what I received there I now send back (rc_a/rd_a as send counts)
     do r = 0, nranks-1
       off = rd_a(r); ry0 = blk_y0(r); rny = blk_ny(r); rx0 = blk_x0(r); rnx = blk_nx(r)
-      !$acc host_data use_device(rwork, sbuf)
+      !$acc host_data use_device(rwork)
       call transpose_to_zfast(rwork, sbuf(off+1), nx, ny, lnzs, rny, lnzs, rny, rnx, ry0-1, rx0-1, 0, 0, &
            acc_get_cuda_stream(acc_async_sync))
       !$acc end host_data
@@ -485,7 +486,7 @@ contains
     call exchange(rc_a, rd_a, sc_a, sd_a)
     do r = 0, nranks-1
       off = sd_a(r); kz0 = slab_z0(r); knz = slab_nz(r)
-      !$acc parallel loop collapse(3) present(p, rbuf)
+      !$acc parallel loop collapse(3) present(p)
       do i = 1, lnxl
         do j = 1, lnyl
           do k = 1, knz
@@ -502,7 +503,7 @@ contains
     lnkx = nkx; lnml = nml; lnzs = nzs
     do r = 0, nranks-1
       off = sd_b(r); rm0 = mode_m0(r); rnm = mode_nm(r)
-      !$acc parallel loop collapse(2) present(cwork, sbuf) private(mg, ikx, iky)
+      !$acc parallel loop collapse(2) present(cwork) private(mg, ikx, iky)
       do k = 1, lnzs
         do m = 1, rnm
           mg = rm0 + m - 1
@@ -515,7 +516,7 @@ contains
     call exchange(sc_b, sd_b, rc_b, rd_b)
     do r = 0, nranks-1
       off = rd_b(r); kz0 = slab_z0(r); knz = slab_nz(r)
-      !$acc parallel loop collapse(2) present(mwork, rbuf)
+      !$acc parallel loop collapse(2) present(mwork)
       do k = 1, knz
         do m = 1, lnml
           mwork(m, kz0+k-1) = cmplx(rbuf(off + 2*(m + lnml*(k-1)) - 1), rbuf(off + 2*(m + lnml*(k-1))), dp)
@@ -530,7 +531,7 @@ contains
     lnkx = nkx; lnml = nml; lnzs = nzs
     do r = 0, nranks-1
       off = rd_b(r); kz0 = slab_z0(r); knz = slab_nz(r)
-      !$acc parallel loop collapse(2) present(mwork, sbuf)
+      !$acc parallel loop collapse(2) present(mwork)
       do k = 1, knz
         do m = 1, lnml
           sbuf(off + 2*(m + lnml*(k-1)) - 1) = real(mwork(m, kz0+k-1), dp)
@@ -541,7 +542,7 @@ contains
     call exchange(rc_b, rd_b, sc_b, sd_b)
     do r = 0, nranks-1
       off = sd_b(r); rm0 = mode_m0(r); rnm = mode_nm(r)
-      !$acc parallel loop collapse(2) present(cwork, rbuf) private(mg, ikx, iky)
+      !$acc parallel loop collapse(2) present(cwork) private(mg, ikx, iky)
       do k = 1, lnzs
         do m = 1, rnm
           mg = rm0 + m - 1

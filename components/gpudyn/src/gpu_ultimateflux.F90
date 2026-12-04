@@ -1,12 +1,14 @@
 ! Taken from EPCC's OpenACC MONC (github.com/EPCCed/monc, branch accelerated_async_advection, commit 60ee540,
 ! components/tvdadvectionacc/src/ultimatefluxacc.F90; Christopher Day, Andrew Clarke, Nick Brown; BSD-3-Clause as
 ! MONC). Only the module name is changed. It is ultimateflux.F90 with array arguments and acc routine seq.
+! Mixed build: the output fluxes are stored in TVD_PRECISION (the kind of gpu_tvdadvection's flux arrays); the
+! arithmetic here stays DEFAULT_PRECISION (this column-per-thread path is optional and slower, gpu_tvd_ultflx).
 !> Calculates the effective face values for advection using Leonard's ultimate quickest scheme with
 !! first multi-dimension limiter and gradient terms added to the quickest scheme.
 module gpu_ultimateflux_mod
   use prognostics_mod, only : prognostic_field_type
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
-  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION, TVD_PRECISION
   implicit none
 
 #ifndef TEST_MODE
@@ -32,7 +34,7 @@ contains
     integer, dimension(3), intent(in) :: local_domain_end_index, local_grid_size
     integer, dimension(3), intent(in) :: parallel_my_coords, parallel_dim_sizes
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z, flux_y, flux_previous_x
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_z, flux_y, flux_previous_x
 
     integer :: tester
 
@@ -69,7 +71,7 @@ contains
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_z
 
     if (kmin==1) call handle_vertical_fluxes_bottomofcolumn(y_flow_index, x_flow_index, u, v, w, y_scalar_index, x_scalar_index, &
          zf, cx, cy, kdof, dt, flux_z, rdz, rdzn, dzn)
@@ -94,7 +96,7 @@ contains
     real(kind=DEFAULT_PRECISION), intent(in) :: cx, cy
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_x
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_x
 
     integer :: k, kp1, kp0
     real(kind=DEFAULT_PRECISION) :: advneg, advpos, fgt1, fgt2, fc, fcurvs, fd, fdels, fu, sum_cfl_out
@@ -179,7 +181,7 @@ contains
     real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_y
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_y
 
     integer :: k, kp1, kp0, jofset, jperiod
     real(kind=DEFAULT_PRECISION) :: advneg, advpos, fgt1, fgt2, fc, fcurvs, fd, fdels, fu, sum_cfl_out
@@ -245,7 +247,7 @@ contains
     real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_z
 
     integer :: kofset, k
     real(kind=DEFAULT_PRECISION) :: advneg, advpos, fgt1, fgt2, fc, fcurvs, fd, fdels, fu, rdc, rdu, sum_cfl_out
@@ -311,7 +313,7 @@ contains
     real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: v
     real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_z
 
     integer :: k
     real(kind=DEFAULT_PRECISION) :: fgt1, fgt2, fc, fcurvs, fd, fdels, fu, rdc, rdu, sum_cfl_out
@@ -415,7 +417,7 @@ contains
     real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: u
     integer, dimension(3), intent(in) :: local_grid_size
     real(kind=DEFAULT_PRECISION), intent(in), dimension(:) :: rdz, rdzn, dzn
-    real(kind=DEFAULT_PRECISION), intent(inout), dimension(:) :: flux_z
+    real(kind=TVD_PRECISION), intent(inout), dimension(:) :: flux_z
 
     integer :: k
     real(kind=DEFAULT_PRECISION) :: fgt1, fgt2, fc, fcurvs, fd, fdels, fu, rdc, rdu, sum_cfl_out

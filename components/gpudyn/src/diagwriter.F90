@@ -29,7 +29,7 @@ module diag_writer_mod
   use grids_mod, only : X_INDEX, Y_INDEX
   use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH
   use collections_mod, only : list_type, c_size, c_get_string
-  use registry_mod, only : get_all_component_published_fields, get_component_field_value, &
+  use registry_mod, only : get_all_component_published_fields, fill_component_field_value, &
        get_component_field_information
   use optionsdatabase_mod, only : options_has_key, options_get_integer, options_get_string, options_get_logical
   use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
@@ -99,7 +99,7 @@ contains
   subroutine collect(current_state)
     type(model_state_type), target, intent(inout) :: current_state
 
-    integer :: i, ierr, root
+    integer :: i, k, ierr, root
     type(component_field_value_type) :: val
     real(kind=DEFAULT_PRECISION), allocatable :: buf(:), gbuf(:)
     real(kind=DEFAULT_PRECISION) :: s4(4), g4(4), t_end
@@ -114,11 +114,15 @@ contains
       call check(nf90_put_var(ncid, var_step, current_state%timestep, start=(/nrec/)))
     end if
     do i=1, nfields
-      val=get_component_field_value(current_state, trim(fields(i)%name))
+      ! In place and with a loop, not by assignment: in GPU builds an assignment between (managed) arrays is a
+      ! cudaMemcpy, after which every host read of the copy is a page fault (see fill_component_field_value)
+      call fill_component_field_value(current_state, trim(fields(i)%name), val)
       if (fields(i)%ndim == 1) then
         allocate(buf(fields(i)%n), gbuf(fields(i)%n))
         if (allocated(val%real_1d_array)) then
-          buf=val%real_1d_array(1:fields(i)%n)
+          do k=1, fields(i)%n
+            buf(k)=val%real_1d_array(k)
+          end do
         else
           buf=0.0_DEFAULT_PRECISION   ! published but not computed (missing on every rank, so the sum is 0)
           if (nrec == 1) call log_master_log(LOG_INFO, "diag_writer: no value for "//trim(fields(i)%name))

@@ -1,3 +1,7 @@
+! GPU builds: automatic arrays (the per-column work arrays below) and function results on the stack (line below,
+! read by misc/gen_makefile_nv.py). In diag_async's thread this runs once per column; on the heap they would come
+! from the managed memory pool that the GPU path also allocates from (see diagasync.F90).
+!nvflags: -Mstack_arrays
 module subgrid_profile_diagnostics_mod
   use monc_component_mod, only : COMPONENT_SCALAR_FIELD_TYPE, COMPONENT_DOUBLE_DATA_TYPE, &
        COMPONENT_ARRAY_FIELD_TYPE, COMPONENT_INTEGER_DATA_TYPE, &
@@ -39,8 +43,7 @@ module subgrid_profile_diagnostics_mod
 ! These arrays should in due course be allocated conditionally,
 ! but let's just get it working first.
   real(kind=DEFAULT_PRECISION), dimension(:), allocatable ::     &
-       epsth, ssq, elamr_sq, richardson_number,     &
-       subgrid_tke
+       elamr_sq, subgrid_tke
   real(kind=DEFAULT_PRECISION), dimension(:,:), allocatable ::   &
        subke_2d
 ! Constants here provisionally
@@ -147,16 +150,13 @@ contains
          ,   buoysg_tot(current_state%local_grid%size(Z_INDEX)) )
 
 !   Check consistency of any changes with the deallocations later.
-    allocate(ssq(current_state%local_grid%size(Z_INDEX)))
     allocate(elamr_sq(current_state%local_grid%size(Z_INDEX)))
-    allocate(richardson_number(current_state%local_grid%size(Z_INDEX)))
     allocate(subgrid_tke(current_state%local_grid%size(Z_INDEX)))
     ! subgrid tke 2d scalar field, included in this component to prevent copying
     ! of code. Need to revisit this
     allocate(subke_2d(current_state%local_grid%size(Y_INDEX),current_state%local_grid%size(X_INDEX)))
     if (current_state%th%active) then
-       allocate(epsth(current_state%local_grid%size(Z_INDEX))         &
-            ,   theta_dis_tot(current_state%local_grid%size(Z_INDEX)) &
+       allocate(theta_dis_tot(current_state%local_grid%size(Z_INDEX)) &
             ,   wtsg_tot(current_state%local_grid%size(Z_INDEX))      &
             ,   th2sg_tot(current_state%local_grid%size(Z_INDEX)))    
     endif
@@ -200,6 +200,10 @@ contains
       S11, S22, S33, S12, S23, S13, S33_on_p
     real(kind=DEFAULT_PRECISION), dimension(current_state%local_grid%size(Z_INDEX)) :: &
       tau11,tau22, tau33, tau12, tau23, tau13, tau33_on_p
+    ! Per-column results of the smagorinsky_mod functions. Local (on the stack in GPU builds), not module arrays:
+    ! built with -cuda and managed memory, assigning a function result to an allocatable (managed) array is a
+    ! cudaMemcpy (pgf90_man_copyover), three per column, each waiting for the GPU.
+    real(kind=DEFAULT_PRECISION), dimension(current_state%local_grid%size(Z_INDEX)) :: ssq, richardson_number, epsth
     real(kind=DEFAULT_PRECISION), dimension(current_state%local_grid%size(Z_INDEX)) :: u_i_prime_tau_i
     real(kind=DEFAULT_PRECISION) :: vistmp, vis12, vis12a, visonp2, visonp2a, vis13, vis23
     real(kind=DEFAULT_PRECISION), dimension(current_state%local_grid%size(Z_INDEX)) :: umean, wu_umean, vmean, wv_vmean, &

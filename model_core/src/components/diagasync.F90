@@ -10,9 +10,17 @@
 !! order, so MPI reductions stay collective.
 !! Fields are read from the copy at the point of the first diagnostics component in the step, as in place (the
 !! components in between, e.g. psrce, do not change u, v, w, th, q or the coefficients).
-!! Compiled without OpenACC (line below, read by misc/gen_makefile_nv.py), so that its allocations (the copy's
-!! fields) are plain host memory, not CUDA managed memory: cudaMemcpy into them is a fast DMA copy. Builds with
-!! -DMONC_CUDA_MEMCPY (GPU builds; link with -cuda) use cudaMemcpy, others an assignment.
+!! Compiled without OpenACC (line below, read by misc/gen_makefile_nv.py): nothing here runs on the GPU. That does
+!! not make its allocations plain host memory: under -gpu=mem:managed every allocate is CUDA managed memory, the
+!! copy's arrays included.
+!! GPU builds (-DMONC_CUDA_MEMCPY, link with -cuda) copy each field in two stages: on the main thread a
+!! device-to-device copy into a staging buffer in GPU memory (milliseconds), and at the start of the diagnostics
+!! thread a device-to-host copy from there into the copy array, which is kept resident on the host
+!! (keep_on_host), so the diagnostics read it without page faults. Other builds use an assignment.
+!! The thread must not issue CUDA work per column either: built with -cuda, an assignment between managed arrays is
+!! a cudaMemcpy (pgf90_man_copyover), so subgrid_profile_diagnostics keeps its per-column arrays local.
+!! Each sample logs, per component, the thread's time and page faults (a major fault is a managed page that had to
+!! come back from the GPU), and the main thread's wait and collect at the join.
 !nvflags: -noacc
 module diag_async_mod
   use, intrinsic :: iso_c_binding
@@ -22,7 +30,7 @@ module diag_async_mod
   use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use monc_component_mod, only : component_timestep
   use gpu_dispatch_mod, only : kernel_entry_type
-  use logging_mod, only : LOG_ERROR, log_master_log
+  use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
   implicit none
   private
 
@@ -44,6 +52,28 @@ module diag_async_mod
   double precision, save :: copy_secs=0.0d0, wait_secs=0.0d0, assign_secs=0.0d0, memcpy_secs=0.0d0
   integer, save :: ncopies=0
 
+  ! Per-sample profile of the diagnostics thread, filled by the thread and logged by the main thread at the join:
+  ! wall time and the thread's major/minor page faults (getrusage RUSAGE_THREAD) for each queued component, and the
+  ! CPU the thread started on. Under CUDA managed memory a host read of a page resident on the GPU is a major fault.
+  integer, parameter :: RUSAGE_THREAD=1
+  double precision, save :: entry_secs(MAX_ENTRIES)
+  integer(c_long), save :: entry_majflt(MAX_ENTRIES), entry_minflt(MAX_ENTRIES)
+  integer(c_int), save :: thread_cpu=-1
+  integer, save :: sample_step=-1
+  double precision, save :: fetch_secs=0.0d0
+
+  ! GPU builds: one staging buffer in GPU memory per copied field (cudaMalloc, kept for the run), the host copy array
+  ! it is fetched into, and the non-blocking stream both copy stages run on
+  integer, parameter :: MAX_FIELDS=16
+  type staged_field_type
+    type(c_ptr) :: device=c_null_ptr, host=c_null_ptr
+    integer(c_size_t) :: nbytes=0
+  end type staged_field_type
+  type(staged_field_type), save :: staged(MAX_FIELDS)
+  integer, save :: nstaged=0
+  type(c_ptr), save :: copy_stream=c_null_ptr
+  integer(c_int), parameter :: CUDA_DEVICE_TO_HOST=2, CUDA_DEVICE_TO_DEVICE=3, CUDA_STREAM_NON_BLOCKING=1
+
   interface
     integer(c_int) function pthread_create(thread, attr, start, arg) bind(c, name="pthread_create")
       import :: c_long, c_ptr, c_funptr, c_int
@@ -52,29 +82,52 @@ module diag_async_mod
       type(c_funptr), value :: start
       type(c_ptr), value :: arg
     end function pthread_create
-    integer(c_int) function cudaMemcpy(dst, src, count, kind) bind(c, name="cudaMemcpy")
+    integer(c_int) function cudaMalloc(ptr, count) bind(c, name="cudaMalloc")
       import :: c_ptr, c_size_t, c_int
-      type(c_ptr), value :: dst, src
+      type(c_ptr), intent(out) :: ptr
+      integer(c_size_t), value :: count
+    end function cudaMalloc
+    integer(c_int) function cudaMemcpyAsync(dst, src, count, kind, stream) bind(c, name="cudaMemcpyAsync")
+      import :: c_ptr, c_size_t, c_int
+      type(c_ptr), value :: dst, src, stream
       integer(c_size_t), value :: count
       integer(c_int), value :: kind
-    end function cudaMemcpy
-    subroutine diag_async_d2h(src, n, dst) bind(c, name="diag_async_d2h")
-      import :: c_size_t, c_ptr, FIELD_PRECISION
-      integer(c_size_t), value :: n
-      real(kind=FIELD_PRECISION), intent(in) :: src(n)
-      type(c_ptr), value :: dst
-    end subroutine diag_async_d2h
-    integer(c_int) function cudaHostRegister(ptr, count, flags) bind(c, name="cudaHostRegister")
+    end function cudaMemcpyAsync
+    integer(c_int) function cudaStreamCreateWithFlags(stream, flags) bind(c, name="cudaStreamCreateWithFlags")
+      import :: c_ptr, c_int
+      type(c_ptr), intent(out) :: stream
+      integer(c_int), value :: flags
+    end function cudaStreamCreateWithFlags
+    integer(c_int) function cudaStreamSynchronize(stream) bind(c, name="cudaStreamSynchronize")
+      import :: c_ptr, c_int
+      type(c_ptr), value :: stream
+    end function cudaStreamSynchronize
+    integer(c_int) function cudaDeviceSynchronize() bind(c, name="cudaDeviceSynchronize")
+      import :: c_int
+    end function cudaDeviceSynchronize
+    integer(c_int) function cudaMemAdvise(ptr, count, advice, device) bind(c, name="cudaMemAdvise")
       import :: c_ptr, c_size_t, c_int
       type(c_ptr), value :: ptr
       integer(c_size_t), value :: count
-      integer(c_int), value :: flags
-    end function cudaHostRegister
+      integer(c_int), value :: advice, device
+    end function cudaMemAdvise
+    integer(c_int) function cudaGetDevice(device) bind(c, name="cudaGetDevice")
+      import :: c_int
+      integer(c_int), intent(out) :: device
+    end function cudaGetDevice
     integer(c_int) function pthread_join(thread, retval) bind(c, name="pthread_join")
       import :: c_long, c_ptr, c_int
       integer(c_long), value :: thread
       type(c_ptr), value :: retval
     end function pthread_join
+    integer(c_int) function getrusage(who, usage) bind(c, name="getrusage")
+      import :: c_int, c_long
+      integer(c_int), value :: who
+      integer(c_long), intent(out) :: usage(18)   ! struct rusage: 2 timevals, then 14 longs (minflt 9, majflt 10)
+    end function getrusage
+    integer(c_int) function sched_getcpu() bind(c, name="sched_getcpu")
+      import :: c_int
+    end function sched_getcpu
   end interface
 
   public diag_async_add, diag_async_launch, diag_async_finish, diag_async_set_hook, diag_async_stats
@@ -100,6 +153,7 @@ contains
       call make_copy(current_state)
       copy_secs=copy_secs+(mpi_wtime()-t0); ncopies=ncopies+1
       copied_step=current_state%timestep
+      sample_step=current_state%timestep
       nentries=0
     end if
     if (nentries == MAX_ENTRIES) call log_master_log(LOG_ERROR, "diag_async: too many components")
@@ -121,17 +175,25 @@ contains
   !> Joins a running thread and hands its results to the hook (called on every rank at the same points)
   subroutine diag_async_finish()
     integer(c_int) :: rc
-    double precision :: t0
+    integer(c_long) :: ru0(18), ru1(18)
+    double precision :: t0, waited, collect_secs
     double precision, external :: mpi_wtime
+    waited=0.0d0
     if (running) then
       t0=mpi_wtime()
       rc=pthread_join(thread_id, c_null_ptr)
-      wait_secs=wait_secs+(mpi_wtime()-t0)
+      waited=mpi_wtime()-t0
+      wait_secs=wait_secs+waited
       running=.false.
     end if
     if (pending) then
       pending=.false.
+      t0=mpi_wtime()
+      rc=getrusage(RUSAGE_THREAD, ru0)
       if (associated(collect_hook)) call collect_hook(dstate)
+      rc=getrusage(RUSAGE_THREAD, ru1)
+      collect_secs=mpi_wtime()-t0
+      call log_sample_profile(waited, collect_secs, ru1(10)-ru0(10))
     end if
     nentries=0
   end subroutine diag_async_finish
@@ -146,15 +208,49 @@ contains
     type(c_ptr), value :: arg
     type(c_ptr) :: thread_main
     integer :: m
+    integer(c_int) :: rc
+    integer(c_long) :: ru0(18), ru1(18)
+    double precision :: t0
+    double precision, external :: mpi_wtime
+    thread_cpu=sched_getcpu()
+    t0=mpi_wtime()
+    call fetch_staged_fields()
+    fetch_secs=mpi_wtime()-t0
     do m=1, nentries
+      t0=mpi_wtime()
+      rc=getrusage(RUSAGE_THREAD, ru0)
       if (entry_columns(m)) then
         call run_columns(entries(m))
       else
         call entries(m)%ptr(dstate)
       end if
+      rc=getrusage(RUSAGE_THREAD, ru1)
+      entry_secs(m)=mpi_wtime()-t0
+      entry_minflt(m)=ru1(9)-ru0(9)
+      entry_majflt(m)=ru1(10)-ru0(10)
     end do
     thread_main=c_null_ptr
   end function thread_main
+
+  !> One log line per sample: the main thread's wait at the join and its collect (time, major faults), the
+  !! thread's CPU, then per component the thread's time and major/minor page faults
+  subroutine log_sample_profile(waited, collect_secs, collect_majflt)
+    double precision, intent(in) :: waited, collect_secs
+    integer(c_long), intent(in) :: collect_majflt
+    character(len=1024) :: line
+    character(len=160) :: item
+    integer :: m
+    write(line, '(a,i0,a,f0.3,a,f0.3,a,i0,a,i0,a)') "diag_async sample ", sample_step, ": main thread waited ", waited, &
+         " s, collect ", collect_secs, " s (", collect_majflt, " major faults); thread on cpu ", thread_cpu, ";"
+    write(item, '(a,f0.3,a)') " fetch ", fetch_secs, " s;"
+    line=trim(line)//trim(item)
+    do m=1, nentries
+      write(item, '(1x,a,1x,f0.3,a,i0,a,i0,a)') trim(entries(m)%name), entry_secs(m), " s (", entry_majflt(m), &
+           " major, ", entry_minflt(m), " minor faults);"
+      line=trim(line)//trim(item)
+    end do
+    call log_master_log(LOG_INFO, trim(line))
+  end subroutine log_sample_profile
 
   !> Same column order and flags as the timestepper's column loop, on the copy
   subroutine run_columns(entry)
@@ -187,17 +283,23 @@ contains
 
   !> dstate = current_state for what the diagnostics read. The large fields they do not read are moved aside
   !! (move_alloc) during the intrinsic assignment; the ones they read (u v w th q vis diff) are moved aside too and
-  !! copied into dstate's own host arrays (kept between samples) with cudaMemcpy on GPU builds: a DMA copy that
-  !! leaves the device copy in place, instead of host page faults that migrate the managed pages to the host and
-  !! back (0.77 s per copy at 512x512x120 with plain assignment).
+  !! copied into dstate's own arrays (kept between samples, resident on the host): on GPU builds staged in GPU
+  !! memory here and fetched by the thread (fetch_staged_fields). That leaves the model's fields on the GPU, where a
+  !! host assignment would migrate their pages to the host and back (0.77 s per copy at 512x512x120).
   subroutine make_copy(cs)
     type(model_state_type), target, intent(inout) :: cs
     type(prognostic_field_type) :: tmp(16), need(6), keep(6)
     type(prognostic_field_type), dimension(:), allocatable :: tzq, tsq, tdisq, ttr, tztr, tstr, needq, keepq
     integer :: n, nq
+    integer(c_int) :: rc
     double precision :: t0
     double precision, external :: mpi_wtime
 
+#ifdef MONC_CUDA_MEMCPY
+    rc=cudaDeviceSynchronize()   ! the fields are final (any asynchronous GPU work on them is done)
+    if (.not. c_associated(copy_stream)) rc=cudaStreamCreateWithFlags(copy_stream, CUDA_STREAM_NON_BLOCKING)
+#endif
+    nstaged=0
     call move_alloc(cs%zu%data, tmp(1)%data); call move_alloc(cs%zv%data, tmp(2)%data)
     call move_alloc(cs%zw%data, tmp(3)%data); call move_alloc(cs%zth%data, tmp(4)%data)
     call move_alloc(cs%su%data, tmp(5)%data); call move_alloc(cs%sv%data, tmp(6)%data)
@@ -249,11 +351,16 @@ contains
     do n=1, nq
       call copy_field(needq(n), keepq(n), cs%q(n), dstate%q(n))
     end do
+#ifdef MONC_CUDA_MEMCPY
+    rc=cudaStreamSynchronize(copy_stream)   ! staged before the main thread's next kernels change the fields
+    if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: device-to-device copy failed")
+#endif
   end subroutine make_copy
 
-  !> Gives the moved-aside field back to the model (src -> mf) and fills the copy (kept host array -> df)
+  !> Gives the moved-aside field back to the model (src -> mf) and fills the copy (kept host array -> df); on GPU
+  !! builds the field is only staged here (device-to-device, asynchronous on copy_stream)
   subroutine copy_field(src, kept, mf, df)
-    type(prognostic_field_type), intent(inout) :: src, kept, mf, df
+    type(prognostic_field_type), target, intent(inout) :: src, kept, mf, df
     integer(c_int) :: rc
     double precision :: t0
     double precision, external :: mpi_wtime
@@ -266,13 +373,22 @@ contains
            lbound(src%data,3):ubound(src%data,3)))
       kept%data=0.0_DEFAULT_PRECISION    ! first touch on the host
 #ifdef MONC_CUDA_MEMCPY
-      ! pin and map it (kept for the whole run) for the zero-copy kernel in diagasynccopy.F90
-      rc=cudaHostRegister(c_loc(kept%data), int(size(kept%data), c_size_t)*int(storage_size(kept%data)/8, c_size_t), 2_c_int)  ! mapped
+      call keep_on_host(c_loc(kept%data), int(size(kept%data), c_size_t)*int(storage_size(kept%data)/8, c_size_t))
 #endif
     end if
     t0=mpi_wtime()
 #ifdef MONC_CUDA_MEMCPY
-    call diag_async_d2h(src%data, int(size(src%data), c_size_t), c_loc(kept%data))
+    if (nstaged == MAX_FIELDS) call log_master_log(LOG_ERROR, "diag_async: too many fields")
+    nstaged=nstaged+1
+    associate(f => staged(nstaged))
+      f%nbytes=int(size(src%data), c_size_t)*int(storage_size(src%data)/8, c_size_t)
+      f%host=c_loc(kept%data)
+      if (.not. c_associated(f%device)) then
+        rc=cudaMalloc(f%device, f%nbytes)
+        if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: cudaMalloc of a staging buffer failed")
+      end if
+      rc=cudaMemcpyAsync(f%device, c_loc(src%data), f%nbytes, CUDA_DEVICE_TO_DEVICE, copy_stream)
+    end associate
 #else
     kept%data=src%data
 #endif
@@ -280,4 +396,36 @@ contains
     call move_alloc(src%data, mf%data)
     call move_alloc(kept%data, df%data)
   end subroutine copy_field
+
+  !> Diagnostics thread, GPU builds: copies the staged fields from GPU memory into the host copy arrays
+  subroutine fetch_staged_fields()
+    integer :: n
+    integer(c_int) :: rc
+#ifdef MONC_CUDA_MEMCPY
+    do n=1, nstaged
+      rc=cudaMemcpyAsync(staged(n)%host, staged(n)%device, staged(n)%nbytes, CUDA_DEVICE_TO_HOST, copy_stream)
+    end do
+    rc=cudaStreamSynchronize(copy_stream)
+    if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: device-to-host copy failed")
+#endif
+  end subroutine fetch_staged_fields
+
+#ifdef MONC_CUDA_MEMCPY
+  !> Advises the CUDA driver to keep a copy array (managed memory) resident on the host and mapped for this GPU,
+  !! so that the device-to-host copy writes it in place and the diagnostics thread reads it without page faults.
+  !! Without this the copy's writes migrate the pages to the GPU, and the thread's first reads fault them back a
+  !! few hundred kB at a time: thousands of major faults per sample at 512x512x120, which cost up to ~2.7 ms each
+  !! (measured on an A100 node). (cudaHostRegister, used before, fails on managed memory.)
+  subroutine keep_on_host(ptr, nbytes)
+    type(c_ptr), intent(in) :: ptr
+    integer(c_size_t), intent(in) :: nbytes
+    integer(c_int), parameter :: SET_PREFERRED_LOCATION=3, SET_ACCESSED_BY=5, CPU_DEVICE_ID=-1   ! CUDA runtime values
+    integer(c_int) :: device, rc1, rc2, rc3
+    rc1=cudaGetDevice(device)
+    rc2=cudaMemAdvise(ptr, nbytes, SET_PREFERRED_LOCATION, CPU_DEVICE_ID)
+    rc3=cudaMemAdvise(ptr, nbytes, SET_ACCESSED_BY, device)
+    if (rc1 /= 0 .or. rc2 /= 0 .or. rc3 /= 0) call log_master_log(LOG_ERROR, &
+         "diag_async: cudaGetDevice/cudaMemAdvise failed on a copy array")
+  end subroutine keep_on_host
+#endif
 end module diag_async_mod

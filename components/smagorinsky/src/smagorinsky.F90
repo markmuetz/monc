@@ -1,3 +1,7 @@
+! GPU builds: this module's automatic arrays and function results go on the stack (line below, read by
+! misc/gen_makefile_nv.py). The diagnostics thread of diag_async calls these routines once per column; under
+! -gpu=mem:managed heap temporaries come from the managed pool that the GPU path shares (see diagasync.F90).
+!nvflags: -Mstack_arrays
 !> Calculates the Smagorinsky eddy viscosity and diffusivity at l_w-points
 module smagorinsky_mod
   use datadefn_mod, only : DEFAULT_PRECISION

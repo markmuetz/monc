@@ -67,7 +67,7 @@ module registry_mod
        execute_finalisation_callbacks, get_component_info, get_all_registered_components, free_registry, init_registry, &
        order_all_callbacks, display_callbacks_in_order_at_each_stage, get_ordered_groups, &
        is_component_enabled, get_all_component_published_fields, get_component_field_value, get_component_field_information, &
-       is_component_field_available
+       is_component_field_available, fill_component_field_value
 contains
 
   !> Initialises the registry with the provided configuration file
@@ -154,18 +154,32 @@ contains
     character(len=*), intent(in) :: name
     type(component_field_value_type) :: get_component_field_value
 
+    call fill_component_field_value(current_state, name, get_component_field_value)
+  end function get_component_field_value
+
+  !> As get_component_field_value, but fills the caller's value wrapper in place. Assigning the function's result
+  !! copies its arrays, and in GPU builds (-cuda, managed memory) each of those copies is a cudaMemcpy
+  !! (pgf90_man_copyover) that leaves the copy's pages on the GPU, so the caller's host reads then fault them back
+  !! (diag_writer: ~500 page faults per 2D field per sample at 512x512)
+  !! @param name The name of the field to look up
+  !! @param field_value Populated with the value of the field
+  subroutine fill_component_field_value(current_state, name, field_value)
+    type(model_state_type), target, intent(inout) :: current_state
+    character(len=*), intent(in) :: name
+    type(component_field_value_type), intent(out) :: field_value
+
     class(*), pointer :: data
 
     if (c_contains(field_procedure_retrievals, name)) then
       data=>c_get_generic(field_procedure_retrievals, name)
       select type(data)
       type is (pointer_wrapper_value_type)
-        call data%ptr(current_state, name, get_component_field_value)
+        call data%ptr(current_state, name, field_value)
       end select
     else
       call log_master_log(LOG_ERROR, "Published field '"//trim(name)//"' is not found in any enabled components")
     end if
-  end function get_component_field_value
+  end subroutine fill_component_field_value
   
   !> Retrieves information about a components published field which includes its type and size
   !! @param name The name of the field to look up
