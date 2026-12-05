@@ -19,7 +19,7 @@ module gpu_lowerbc_mod
 #endif
 
   logical, save :: rcemip_read=.false., l_rcemip=.false.
-  real(kind=DEFAULT_PRECISION), dimension(:), allocatable, save :: wsy, wry, wsx, wrx   ! level-1 wrap buffers
+  real(kind=FIELD_PRECISION), dimension(:), allocatable, save :: wsy, wry, wsx, wrx   ! level-1 wrap buffers
 
   public gpu_lowerbc_timestep, level1_wrap_any   ! level1_wrap_any public for the standalone halo test
 contains

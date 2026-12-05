@@ -24,7 +24,8 @@
 !nvflags: -noacc
 module diag_async_mod
   use, intrinsic :: iso_c_binding
-  use state_mod, only : model_state_type
+  use state_mod, only : model_state_type, sampling_interval_type
+  use communication_types_mod, only : neighbour_description_type
   use grids_mod, only : X_INDEX, Y_INDEX
   use prognostics_mod, only : prognostic_field_type
   use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
@@ -286,10 +287,18 @@ contains
   !! copied into dstate's own arrays (kept between samples, resident on the host): on GPU builds staged in GPU
   !! memory here and fetched by the thread (fetch_staged_fields). That leaves the model's fields on the GPU, where a
   !! host assignment would migrate their pages to the host and back (0.77 s per copy at 512x512x120).
+  !! The allocatable arrays of derived type with allocatable components (q, the halo swap neighbours with their
+  !! buffers, sampling) are moved aside during the assignment too: in GPU builds (-gpu=mem:managed) nvfortran 25.7
+  !! leaks host memory on every intrinsic assignment that copies such an array (a small Fortran test showed it:
+  !! the size of the copied components, every time), which leaked ~60 MiB per rank per sample in a 6.25 m production
+  !! run (11.5 GB per hour over 4 ranks). The copy keeps its own q array between samples (only the data of the
+  !! fields is filled, as for u, v, w, th) and has no halo swap neighbours or sampling (the diagnostics use neither).
   subroutine make_copy(cs)
     type(model_state_type), target, intent(inout) :: cs
     type(prognostic_field_type) :: tmp(16), need(6), keep(6)
-    type(prognostic_field_type), dimension(:), allocatable :: tzq, tsq, tdisq, ttr, tztr, tstr, needq, keepq
+    type(prognostic_field_type), dimension(:), allocatable :: tzq, tsq, tdisq, ttr, tztr, tstr, needq, keepq, tq, dq
+    type(neighbour_description_type), dimension(:), allocatable :: tvisn, tdiffn
+    type(sampling_interval_type), dimension(:), allocatable :: tsamp
     integer :: n, nq
     integer(c_int) :: rc
     double precision :: t0
@@ -329,9 +338,29 @@ contains
       end do
     end if
 
+    ! no array of derived type with allocatable components in the assignment (see above)
+    call move_alloc(cs%q, tq); call move_alloc(dstate%q, dq); call move_alloc(cs%sampling, tsamp)
+    call move_alloc(cs%viscosity_halo_swap_state%halo_swap_neighbours, tvisn)
+    call move_alloc(cs%diffusion_halo_swap_state%halo_swap_neighbours, tdiffn)
+
     t0=mpi_wtime()
     dstate=cs
     assign_secs=assign_secs+(mpi_wtime()-t0)
+
+    call move_alloc(tq, cs%q); call move_alloc(tsamp, cs%sampling)
+    call move_alloc(tvisn, cs%viscosity_halo_swap_state%halo_swap_neighbours)
+    call move_alloc(tdiffn, cs%diffusion_halo_swap_state%halo_swap_neighbours)
+    ! the copy's q array (kept between samples): the fields' metadata here, their data by copy_field below
+    if (allocated(dq)) then
+      if (size(dq) /= nq) deallocate(dq)
+    end if
+    if (.not. allocated(dq) .and. nq > 0) allocate(dq(nq))
+    call move_alloc(dq, dstate%q)
+    do n=1, nq
+      dstate%q(n)%active=cs%q(n)%active
+      dstate%q(n)%halo_allocated=cs%q(n)%halo_allocated
+      dstate%q(n)%grid=cs%q(n)%grid
+    end do
 
     call move_alloc(tmp(1)%data, cs%zu%data); call move_alloc(tmp(2)%data, cs%zv%data)
     call move_alloc(tmp(3)%data, cs%zw%data); call move_alloc(tmp(4)%data, cs%zth%data)

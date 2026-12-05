@@ -32,7 +32,11 @@ module datadefn_mod
   !< Precision of the GPU TVD advection of scalars (gpudyn: gpu_tvdflux stencil arithmetic and the face-flux work
   !< arrays of gpu_tvdadvection). Follows FIELD_PRECISION, so single in the mixed build: its inputs are single
   !< fields already, and the fluxes only feed the flux divergence, which is still formed in DEFAULT_PRECISION.
+#ifdef MONC_TVD_DOUBLE
+  integer, public, parameter :: TVD_PRECISION = DEFAULT_PRECISION   ! TVD fluxes in double in a mixed build
+#else
   integer, public, parameter :: TVD_PRECISION = FIELD_PRECISION
+#endif
   !< Solver precision is used in the interative solver
   integer, public, parameter :: SOLVER_PRECISION = DOUBLE_PRECISION 
   !< MPI communication type which we use for the prognostic and calculation data

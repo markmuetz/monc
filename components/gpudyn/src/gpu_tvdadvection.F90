@@ -9,8 +9,8 @@
 !!
 !! Precision: the face fluxes fx, fy, fz and the stencil arithmetic are TVD_PRECISION (single in the mixed build;
 !! datadefn_mod), with single copies of cx, cy, dt and the vertical-grid factors. The divergence is formed in
-!! DEFAULT_PRECISION and stored once into the source term. The y-flux wrap buffers stay DEFAULT_PRECISION (exact
-!! copies of the fluxes; the MPI exchange routine is shared with double data).
+!! DEFAULT_PRECISION and stored once into the source term. The y-flux wrap buffers are TVD_PRECISION too, so the
+!! fluxes cross MPI in the kind they are stored in.
 module gpu_tvdadvection_mod
   use state_mod, only : model_state_type, FORWARD_STEPPING
   use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION, TVD_PRECISION
@@ -30,7 +30,7 @@ module gpu_tvdadvection_mod
 
   real(kind=TVD_PRECISION), dimension(:,:,:), allocatable, save :: fx, fy, fz
   real(kind=TVD_PRECISION), dimension(:), allocatable, save :: rdz_t, rdzn_t, dzn_t   ! vertical grid in TVD_PRECISION
-  real(kind=DEFAULT_PRECISION), dimension(:), allocatable, save :: wsb, wrb   ! y flux wrap buffers (several y ranks)
+  real(kind=TVD_PRECISION), dimension(:), allocatable, save :: wsb, wrb   ! y flux wrap buffers (several y ranks)
   logical, save :: use_ultflx=.false.   ! gpu_tvd_ultflx=.true.: EPCC's column-per-thread ultflx (slower)
 
   public gpu_tvdadvection_timestep, y_flux_wrap   ! y_flux_wrap public for the standalone halo test
@@ -165,7 +165,7 @@ contains
   subroutine row_to_buf(nz, ny, nx, j0, xs, xe, a, buf)
     integer, intent(in) :: nz, ny, nx, j0, xs, xe
     real(kind=TVD_PRECISION), intent(in) :: a(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(inout) :: buf(nz, xs-1:xe)
+    real(kind=TVD_PRECISION), intent(inout) :: buf(nz, xs-1:xe)
     integer :: i, k
     !$acc parallel loop collapse(2) default(present)
     do i=xs-1, xe
@@ -178,7 +178,7 @@ contains
   subroutine buf_to_row(nz, ny, nx, j0, xs, xe, a, buf)
     integer, intent(in) :: nz, ny, nx, j0, xs, xe
     real(kind=TVD_PRECISION), intent(inout) :: a(nz, ny, nx)
-    real(kind=DEFAULT_PRECISION), intent(in) :: buf(nz, xs-1:xe)
+    real(kind=TVD_PRECISION), intent(in) :: buf(nz, xs-1:xe)
     integer :: i, k
     !$acc parallel loop collapse(2) default(present)
     do i=xs-1, xe
