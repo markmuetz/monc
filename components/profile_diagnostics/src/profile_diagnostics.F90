@@ -304,7 +304,9 @@ contains
            options_get_logical(current_state%options_database, "l_partial_liq_ice")
     endif
 
-    call allocate_tvd_diagnostic_terms(current_state, tvd_dgs_terms)
+    ! The TVD diagnostic terms (5 3-D double arrays) are allocated by the CPU TVD advection at its first timestep
+    ! (tvdadvection.F90), the only code that writes them. On the GPU path (gpu_dyn) that never runs, so they stay
+    ! unallocated and the TVD flux terms below are skipped: they would add w*0 (the arrays were zero there).
 
   end subroutine initialisation_callback  
 
@@ -424,7 +426,7 @@ contains
     if (trim(advect_flow) .eq. "pw") then 
        ww_tot(:) = ww_tot(:) + &
             (current_state%w%data(:,jcol,icol)**2.)
-    else if (trim(advect_flow) .eq. "tvd") then
+    else if (trim(advect_flow) .eq. "tvd" .and. allocated(tvd_dgs_terms%adv_w_dgs)) then
        do k=2, current_state%local_grid%size(Z_INDEX)
           ww_tot(k) = ww_tot(k) + 0.5 * &
                ((current_state%w%data(k-1,jcol,icol) + current_state%w%data(k,jcol,icol)) * &
@@ -458,7 +460,7 @@ contains
           uw_tot(k) = uw_tot(k) + uprime_w_local * &
                current_state%w%data(k,jcol,icol)
        enddo
-    else if (trim(advect_flow) .eq. "tvd") then
+    else if (trim(advect_flow) .eq. "tvd" .and. allocated(tvd_dgs_terms%adv_u_dgs)) then
        do k=2, current_state%local_grid%size(Z_INDEX)-1
           uw_tot(k) = uw_tot(k) + 0.5 * (      &
                (current_state%w%data(k,jcol,icol) + current_state%w%data(k,jcol,icol+1)) * &
@@ -481,7 +483,7 @@ contains
           vw_tot(k) = vw_tot(k) + vprime_w_local * &
                current_state%w%data(k,jcol,icol)
        enddo
-    else if (trim(advect_flow) .eq. "tvd") then
+    else if (trim(advect_flow) .eq. "tvd" .and. allocated(tvd_dgs_terms%adv_v_dgs)) then
        do k=2, current_state%local_grid%size(Z_INDEX)-1
           vw_tot(k) = vw_tot(k) + 0.5 * (      &
                (current_state%w%data(k,jcol,icol) + current_state%w%data(k,jcol+1,icol)) * &
@@ -568,7 +570,8 @@ contains
              wtheta_cn_tot(k) = wtheta_cn_tot(k) + &
                   current_state%w%data(k,jcol,icol) * &
                   thprime_w_local
-             wtheta_ad_tot(k) = wtheta_ad_tot(k) +           &
+             if (allocated(tvd_dgs_terms%adv_th_dgs)) &
+                  wtheta_ad_tot(k) = wtheta_ad_tot(k) +           &
                   current_state%w%data(k,jcol,icol) *         &
                   tvd_dgs_terms%adv_th_dgs(k+1,jcol,icol)
           enddo
@@ -1147,6 +1150,7 @@ contains
        enddo
     else if (trim(advect_q) .eq. "tvd") then
        do k=2, current_state%local_grid%size(Z_INDEX)-1
+          if (allocated(tvd_dgs_terms%adv_q_dgs)) &
           wq_ad(k) = wq_ad(k) + (current_state%w%data(k,jcol,icol) & 
                * tvd_dgs_terms%adv_q_dgs(k+1, jcol, icol, iq) )
           wq_cn(k) = wq_cn(k) +  ( 0.5 * (  & 

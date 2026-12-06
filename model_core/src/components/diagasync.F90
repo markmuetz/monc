@@ -13,10 +13,18 @@
 !! Compiled without OpenACC (line below, read by misc/gen_makefile_nv.py): nothing here runs on the GPU. That does
 !! not make its allocations plain host memory: under -gpu=mem:managed every allocate is CUDA managed memory, the
 !! copy's arrays included.
-!! GPU builds (-DMONC_CUDA_MEMCPY, link with -cuda) copy each field in two stages: on the main thread a
-!! device-to-device copy into a staging buffer in GPU memory (milliseconds), and at the start of the diagnostics
-!! thread a device-to-host copy from there into the copy array, which is kept resident on the host
-!! (keep_on_host), so the diagnostics read it without page faults. Other builds use an assignment.
+!! GPU builds (-DMONC_CUDA_MEMCPY, link with -cuda) stage each field on the host: the main thread copies it from GPU
+!! memory into a page-locked staging buffer (cudaMallocHost, one per copied field, kept for the run; cudaMemcpyAsync,
+!! then wait), and the diagnostics thread copies the buffers into the copy arrays with a host memcpy
+!! (fetch_staged_fields). The copy arrays are managed memory (as every allocate here), first touched on the host and
+!! kept resident there (keep_on_host), and only the CPU ever writes or reads them, so they take no GPU memory. Before,
+!! each took one field of GPU memory although advised to stay on the host (+984 MiB for 8 copies at 512x512x120):
+!! their zero fill (kept%data=0, a managed memset under -cuda) populated them in GPU memory (measured).
+!! The earlier direct cudaMemcpy into them was also slow (~1.3 s per sample there). The staging buffers cost host
+!! memory only (one field each, ~32 B per point in the mixed build).
+!! Option diag_async_stage_on_gpu=.true. restores the earlier two-stage copy: device-to-device into staging buffers in
+!! GPU memory (milliseconds on the main thread), then device-to-host in the diagnostics thread; the buffers
+!! (cudaMalloc, kept for the run) cost one field of GPU memory per copied field. Other builds use an assignment.
 !! The thread must not issue CUDA work per column either: built with -cuda, an assignment between managed arrays is
 !! a cudaMemcpy (pgf90_man_copyover), so subgrid_profile_diagnostics keeps its per-column arrays local.
 !! Each sample logs, per component, the thread's time and page faults (a major fault is a managed page that had to
@@ -32,6 +40,7 @@ module diag_async_mod
   use monc_component_mod, only : component_timestep
   use gpu_dispatch_mod, only : kernel_entry_type
   use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
+  use optionsdatabase_mod, only : options_has_key, options_get_logical
   implicit none
   private
 
@@ -63,17 +72,20 @@ module diag_async_mod
   integer, save :: sample_step=-1
   double precision, save :: fetch_secs=0.0d0
 
-  ! GPU builds: one staging buffer in GPU memory per copied field (cudaMalloc, kept for the run), the host copy array
-  ! it is fetched into, and the non-blocking stream both copy stages run on
+  ! GPU builds: one staging buffer per copied field (page-locked host memory from cudaMallocHost, or with
+  ! diag_async_stage_on_gpu GPU memory from cudaMalloc; kept for the run), the host copy array it is fetched into,
+  ! and the non-blocking stream the copies run on
   integer, parameter :: MAX_FIELDS=16
   type staged_field_type
-    type(c_ptr) :: device=c_null_ptr, host=c_null_ptr
+    type(c_ptr) :: device=c_null_ptr, pinned=c_null_ptr, host=c_null_ptr
     integer(c_size_t) :: nbytes=0
   end type staged_field_type
   type(staged_field_type), save :: staged(MAX_FIELDS)
   integer, save :: nstaged=0
   type(c_ptr), save :: copy_stream=c_null_ptr
-  integer(c_int), parameter :: CUDA_DEVICE_TO_HOST=2, CUDA_DEVICE_TO_DEVICE=3, CUDA_STREAM_NON_BLOCKING=1
+  integer(c_int), parameter :: CUDA_DEVICE_TO_HOST=2, CUDA_DEVICE_TO_DEVICE=3, CUDA_STREAM_NON_BLOCKING=1, &
+       CUDA_DEFAULT=4
+  logical, save :: stage_on_gpu=.false., options_read=.false.
 
   interface
     integer(c_int) function pthread_create(thread, attr, start, arg) bind(c, name="pthread_create")
@@ -88,6 +100,22 @@ module diag_async_mod
       type(c_ptr), intent(out) :: ptr
       integer(c_size_t), value :: count
     end function cudaMalloc
+    integer(c_int) function cudaMallocHost(ptr, count) bind(c, name="cudaMallocHost")
+      import :: c_ptr, c_size_t, c_int
+      type(c_ptr), intent(out) :: ptr
+      integer(c_size_t), value :: count
+    end function cudaMallocHost
+    type(c_ptr) function memset(dst, c, count) bind(c, name="memset")
+      import :: c_ptr, c_int, c_size_t
+      type(c_ptr), value :: dst
+      integer(c_int), value :: c
+      integer(c_size_t), value :: count
+    end function memset
+    type(c_ptr) function memcpy(dst, src, count) bind(c, name="memcpy")
+      import :: c_ptr, c_size_t
+      type(c_ptr), value :: dst, src
+      integer(c_size_t), value :: count
+    end function memcpy
     integer(c_int) function cudaMemcpyAsync(dst, src, count, kind, stream) bind(c, name="cudaMemcpyAsync")
       import :: c_ptr, c_size_t, c_int
       type(c_ptr), value :: dst, src, stream
@@ -148,6 +176,11 @@ contains
     double precision :: t0
     double precision, external :: mpi_wtime
 
+    if (.not. options_read) then
+      options_read=.true.
+      if (options_has_key(current_state%options_database, "diag_async_stage_on_gpu")) &
+           stage_on_gpu=options_get_logical(current_state%options_database, "diag_async_stage_on_gpu")
+    end if
     if (copied_step /= current_state%timestep) then
       call diag_async_finish()
       t0=mpi_wtime()
@@ -381,8 +414,8 @@ contains
       call copy_field(needq(n), keepq(n), cs%q(n), dstate%q(n))
     end do
 #ifdef MONC_CUDA_MEMCPY
-    rc=cudaStreamSynchronize(copy_stream)   ! staged before the main thread's next kernels change the fields
-    if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: device-to-device copy failed")
+    rc=cudaStreamSynchronize(copy_stream)   ! copied (or staged) before the main thread's next kernels change the fields
+    if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: copy of the fields failed")
 #endif
   end subroutine make_copy
 
@@ -391,6 +424,7 @@ contains
   subroutine copy_field(src, kept, mf, df)
     type(prognostic_field_type), target, intent(inout) :: src, kept, mf, df
     integer(c_int) :: rc
+    type(c_ptr) :: dst
     double precision :: t0
     double precision, external :: mpi_wtime
     if (.not. allocated(src%data)) return
@@ -400,9 +434,14 @@ contains
     if (.not. allocated(kept%data)) then
       allocate(kept%data(lbound(src%data,1):ubound(src%data,1), lbound(src%data,2):ubound(src%data,2), &
            lbound(src%data,3):ubound(src%data,3)))
-      kept%data=0.0_DEFAULT_PRECISION    ! first touch on the host
 #ifdef MONC_CUDA_MEMCPY
+      ! first touch on the host with a libc memset: built with -cuda, the assignment kept%data=0 is a managed memset
+      ! (pgf90_man_memset4v) that populates the pages in GPU memory, one field of GPU memory per copy array (measured,
+      ! +1024 MiB at 512x512x120 with the arrays otherwise touched only by the CPU)
+      dst=memset(c_loc(kept%data), 0_c_int, int(size(kept%data), c_size_t)*int(storage_size(kept%data)/8, c_size_t))
       call keep_on_host(c_loc(kept%data), int(size(kept%data), c_size_t)*int(storage_size(kept%data)/8, c_size_t))
+#else
+      kept%data=0.0_DEFAULT_PRECISION    ! first touch on the host
 #endif
     end if
     t0=mpi_wtime()
@@ -412,11 +451,19 @@ contains
     associate(f => staged(nstaged))
       f%nbytes=int(size(src%data), c_size_t)*int(storage_size(src%data)/8, c_size_t)
       f%host=c_loc(kept%data)
-      if (.not. c_associated(f%device)) then
+      if (.not. stage_on_gpu) then
+        ! into a page-locked staging buffer on the main thread (make_copy waits for it); the thread copies it on
+        if (.not. c_associated(f%pinned)) then
+          rc=cudaMallocHost(f%pinned, f%nbytes)
+          if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: cudaMallocHost of a staging buffer failed")
+        end if
+        rc=cudaMemcpyAsync(f%pinned, c_loc(src%data), f%nbytes, CUDA_DEFAULT, copy_stream)
+        if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: device-to-host copy failed")
+      else if (.not. c_associated(f%device)) then
         rc=cudaMalloc(f%device, f%nbytes)
         if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: cudaMalloc of a staging buffer failed")
       end if
-      rc=cudaMemcpyAsync(f%device, c_loc(src%data), f%nbytes, CUDA_DEVICE_TO_DEVICE, copy_stream)
+      if (stage_on_gpu) rc=cudaMemcpyAsync(f%device, c_loc(src%data), f%nbytes, CUDA_DEVICE_TO_DEVICE, copy_stream)
     end associate
 #else
     kept%data=src%data
@@ -426,11 +473,20 @@ contains
     call move_alloc(kept%data, df%data)
   end subroutine copy_field
 
-  !> Diagnostics thread, GPU builds: copies the staged fields from GPU memory into the host copy arrays
+  !> Diagnostics thread, GPU builds: copies the staged fields into the host copy arrays (a host memcpy from the
+  !! page-locked buffers, so the copy arrays are never written by the GPU; with diag_async_stage_on_gpu a
+  !! device-to-host copy from the GPU buffers)
   subroutine fetch_staged_fields()
     integer :: n
     integer(c_int) :: rc
+    type(c_ptr) :: dst
 #ifdef MONC_CUDA_MEMCPY
+    if (.not. stage_on_gpu) then
+      do n=1, nstaged
+        dst=memcpy(staged(n)%host, staged(n)%pinned, staged(n)%nbytes)
+      end do
+      return
+    end if
     do n=1, nstaged
       rc=cudaMemcpyAsync(staged(n)%host, staged(n)%device, staged(n)%nbytes, CUDA_DEVICE_TO_HOST, copy_stream)
     end do

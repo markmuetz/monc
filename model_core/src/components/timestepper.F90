@@ -37,6 +37,10 @@ module timestepper_mod
   character(len=STRING_LENGTH) :: timed_names(MAX_TIMED)
   double precision :: timed_secs(MAX_TIMED)=0.0d0
   logical :: socrates_enabled
+  ! Memory probe: steps listed in the environment variable MONC_MEMPROBE_STEPS (comma separated) call
+  ! memshim_probe(step) at the end of the step, if a library that defines it is preloaded. Off otherwise.
+  integer, parameter :: MAX_PROBES=32
+  integer :: nprobes=0, probe_steps(MAX_PROBES)
 
   public init_timestepper, timestep, finalise_timestepper
 contains
@@ -62,6 +66,7 @@ contains
          diag_async=options_get_logical(current_state%options_database, "diag_async")
     if (options_has_key(current_state%options_database, "component_timing")) &
          timing_on=options_get_logical(current_state%options_database, "component_timing")
+    call init_mem_probe()
   end subroutine init_timestepper  
 
   !> Performs a timestep, which is comprised of executing each group of components in the order that they have been configured
@@ -85,7 +90,55 @@ contains
         call timestep_column(current_state, group_descriptors(i))
       end if
     end do    
+    if (nprobes > 0) then
+      if (any(probe_steps(1:nprobes) == current_state%timestep)) call mem_probe(current_state%timestep)
+    end if
   end subroutine timestep
+
+  !> Reads MONC_MEMPROBE_STEPS (comma-separated step numbers) for mem_probe
+  subroutine init_mem_probe()
+    character(len=512) :: env
+    integer :: n, i, j, ios
+    call get_environment_variable("MONC_MEMPROBE_STEPS", env, n)
+    if (n == 0) return
+    i=1
+    do while (i <= len_trim(env) .and. nprobes < MAX_PROBES)
+      j=index(env(i:), ",")
+      if (j == 0) then
+        j=len_trim(env)+1
+      else
+        j=i+j-1
+      end if
+      nprobes=nprobes+1
+      read(env(i:j-1), *, iostat=ios) probe_steps(nprobes)
+      if (ios /= 0) nprobes=nprobes-1
+      i=j+1
+    end do
+  end subroutine init_mem_probe
+
+  !> Calls memshim_probe(step) from a preloaded library, if there is one (see init_mem_probe)
+  subroutine mem_probe(step)
+    use, intrinsic :: iso_c_binding, only : c_ptr, c_funptr, c_null_ptr, c_null_char, c_associated, c_int, &
+         c_f_procpointer
+    integer, intent(in) :: step
+    interface
+      type(c_funptr) function dlsym(handle, name) bind(c, name="dlsym")
+        import :: c_ptr, c_funptr
+        type(c_ptr), value :: handle
+        character(len=1), dimension(*) :: name
+      end function dlsym
+      subroutine probe_iface(s) bind(c)
+        import :: c_int
+        integer(c_int), value :: s
+      end subroutine probe_iface
+    end interface
+    type(c_funptr) :: fp
+    procedure(probe_iface), pointer :: probe
+    fp=dlsym(c_null_ptr, "memshim_probe"//c_null_char)   ! RTLD_DEFAULT
+    if (.not. c_associated(fp)) return
+    call c_f_procpointer(fp, probe)
+    call probe(int(step, c_int))
+  end subroutine mem_probe
 
   !> Finalises the timestepper by cleaning up allocated memory
   subroutine finalise_timestepper()

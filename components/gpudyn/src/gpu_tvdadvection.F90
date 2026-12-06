@@ -11,7 +11,14 @@
 !! datadefn_mod), with single copies of cx, cy, dt and the vertical-grid factors. The divergence is formed in
 !! DEFAULT_PRECISION and stored once into the source term. The y-flux wrap buffers are TVD_PRECISION too, so the
 !! fluxes cross MPI in the kind they are stored in.
+!!
+!! Memory: fx, fy, fz live in the scratch area shared with the GPU FFT solver (gpu_scratch_mod; the FFT runs later in
+!! the step and fills its own work arrays). They are taken from it at every timestep and not zeroed: every element
+!! divergence reads (k=2..nz; fx i=xs..xe+1, fy j=ys-1..ye, fz j=ys..ye) is written in the same step by
+!! tvd_face_fluxes and y_flux_wrap. gpu_tvd_zero_fluxes=.true. zeroes them each step (3 % of a step at 512x512x120).
 module gpu_tvdadvection_mod
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_f_pointer, c_int64_t, c_intptr_t
+  use gpu_scratch_mod, only : gpu_scratch_get
   use state_mod, only : model_state_type, FORWARD_STEPPING
   use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION, TVD_PRECISION
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
@@ -28,7 +35,11 @@ module gpu_tvdadvection_mod
   private
 #endif
 
-  real(kind=TVD_PRECISION), dimension(:,:,:), allocatable, save :: fx, fy, fz
+  real(kind=TVD_PRECISION), dimension(:,:,:), pointer, contiguous, save :: fx=>null(), fy=>null(), fz=>null()
+  logical, save :: tvd_initialised=.false.
+  ! gpu_tvd_zero_fluxes=.true.: zero fx, fy, fz every step (off by default: tvd_face_fluxes and y_flux_wrap write every
+  ! element divergence reads, k=2..nz, so whatever the FFT left in the shared scratch area is never read; bit-identical)
+  logical, save :: zero_fluxes=.false.
   real(kind=TVD_PRECISION), dimension(:), allocatable, save :: rdz_t, rdzn_t, dzn_t   ! vertical grid in TVD_PRECISION
   real(kind=TVD_PRECISION), dimension(:), allocatable, save :: wsb, wrb   ! y flux wrap buffers (several y ranks)
   logical, save :: use_ultflx=.false.   ! gpu_tvd_ultflx=.true.: EPCC's column-per-thread ultflx (slower)
@@ -45,18 +56,20 @@ contains
          call log_master_log(LOG_ERROR, "gpu_dyn tvd_advection: theta and q only")
     if (.not. (advect_th .or. advect_q)) return
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
-    if (.not. allocated(fx)) then
-      allocate(fx(nz, ny, nx), fy(nz, ny, nx), fz(nz, ny, nx))
-      fx=0.0_TVD_PRECISION; fy=0.0_TVD_PRECISION; fz=0.0_TVD_PRECISION
+    if (.not. tvd_initialised) then
+      tvd_initialised=.true.
       associate(vc => current_state%global_grid%configuration%vertical)
         allocate(rdz_t(nz), rdzn_t(nz), dzn_t(nz))
         rdz_t=real(vc%rdz(1:nz), TVD_PRECISION); rdzn_t=real(vc%rdzn(1:nz), TVD_PRECISION)
         dzn_t=real(vc%dzn(1:nz), TVD_PRECISION)
       end associate
-      !$acc enter data copyin(fx, fy, fz, rdz_t, rdzn_t, dzn_t)
+      !$acc enter data copyin(rdz_t, rdzn_t, dzn_t)
       if (options_has_key(current_state%options_database, "gpu_tvd_ultflx")) &
            use_ultflx=options_get_logical(current_state%options_database, "gpu_tvd_ultflx")
+      if (options_has_key(current_state%options_database, "gpu_tvd_zero_fluxes")) &
+           zero_fluxes=options_get_logical(current_state%options_database, "gpu_tvd_zero_fluxes")
     end if
+    call bind_fluxes(nz, ny, nx)
     dt=current_state%dtm*2.0_DEFAULT_PRECISION
     if (current_state%scalar_stepping == FORWARD_STEPPING) dt=current_state%dtm
     if (advect_th .and. current_state%th%active) then
@@ -77,6 +90,30 @@ contains
       end do
     end if
   end subroutine gpu_tvdadvection_timestep
+
+  !> fx, fy, fz from the shared scratch area (gpu_scratch_mod); zeroed only with gpu_tvd_zero_fluxes=.true.
+  subroutine bind_fluxes(nz, ny, nx)
+    integer, intent(in) :: nz, ny, nx
+    integer(kind=c_int64_t) :: n, nbytes
+    type(c_ptr) :: p
+    n=int(nz, c_int64_t)*int(ny, c_int64_t)*int(nx, c_int64_t)
+    nbytes=n*int(storage_size(1.0_TVD_PRECISION)/8, c_int64_t)
+    p=gpu_scratch_get((3*nbytes+7)/8)
+    call c_f_pointer(p, fx, [nz, ny, nx])
+    call c_f_pointer(transfer(transfer(p, 0_c_intptr_t)+nbytes, p), fy, [nz, ny, nx])
+    call c_f_pointer(transfer(transfer(p, 0_c_intptr_t)+2*nbytes, p), fz, [nz, ny, nx])
+    if (zero_fluxes) call zero3(n, fx, fy, fz)
+  end subroutine bind_fluxes
+
+  subroutine zero3(n, a, b, c)
+    integer(kind=c_int64_t), intent(in) :: n
+    real(kind=TVD_PRECISION), dimension(n), intent(inout) :: a, b, c
+    integer(kind=c_int64_t) :: i
+    !$acc parallel loop default(present)
+    do i=1, n
+      a(i)=0.0_TVD_PRECISION; b(i)=0.0_TVD_PRECISION; c(i)=0.0_TVD_PRECISION
+    end do
+  end subroutine zero3
 
   subroutine advect_scalar(current_state, dt, zf, sf)
     type(model_state_type), target, intent(inout) :: current_state

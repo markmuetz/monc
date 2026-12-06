@@ -186,11 +186,14 @@ contains
     y_size=current_state%local_grid%size(Y_INDEX) + current_state%local_grid%halo_size(Y_INDEX) * 2
     x_size=current_state%local_grid%size(X_INDEX) + current_state%local_grid%halo_size(X_INDEX) * 2
 
-    allocate(current_state%dis%data(z_size, y_size, x_size), &
-         current_state%dis_th%data(z_size, y_size, x_size), current_state%disq(current_state%number_q_fields))
+    ! dis, dis_th and disq are only ever written at level 1 (here and in gpu_lowerbc) and never read: one level is
+    ! enough. (Full 3-D arrays cost 4-8 B per point; on the GPU path the level-1 writes touch every page of dis and
+    ! dis_th, so they were resident on the device.)
+    allocate(current_state%dis%data(1, y_size, x_size), &
+         current_state%dis_th%data(1, y_size, x_size), current_state%disq(current_state%number_q_fields))
 
     do i=1,current_state%number_q_fields
-      allocate(current_state%disq(i)%data(z_size, y_size, x_size))
+      allocate(current_state%disq(i)%data(1, y_size, x_size))
     end do   
   end subroutine allocate_applicable_fields
 

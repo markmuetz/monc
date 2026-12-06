@@ -14,7 +14,7 @@ module tvdadvection_mod
   use mpi, only : MPI_REQUEST_NULL, MPI_STATUS_IGNORE
   use q_indices_mod, only: get_q_index, standard_q_names
   ! Some tvd diagnostic terms 
-  use def_tvd_diagnostic_terms, only: tvd_dgs_terms 
+  use def_tvd_diagnostic_terms, only: tvd_dgs_terms, allocate_tvd_diagnostic_terms
   use registry_mod, only : is_component_enabled
 
   implicit none
@@ -533,6 +533,13 @@ contains
 
     calculate_diagnostics = current_state%diagnostic_sample_timestep &
                             .and. .not. current_state%halo_column
+
+    ! the TVD diagnostic terms read by profile_diagnostics: allocated (and zeroed) here at the first call, not at
+    ! profile_diagnostics' initialisation, so the GPU path (where this callback does not run) does not hold them
+    if (.not. allocated(tvd_dgs_terms%adv_u_dgs)) then
+      if (is_component_enabled(current_state%options_database, "profile_diagnostics")) &
+           call allocate_tvd_diagnostic_terms(current_state, tvd_dgs_terms)
+    end if
 
     current_x_index=current_state%column_local_x
     current_y_index=current_state%column_local_y

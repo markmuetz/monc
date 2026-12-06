@@ -56,11 +56,11 @@ contains
       call simple_level1(nz, ny, nx, current_state%backscatter, current_state%vis_coefficient%data, &
            current_state%diff_coefficient%data, current_state%dis%data)
       if (current_state%backscatter .and. current_state%th%active) &
-           call set_level1(nz, ny, nx, current_state%dis_th%data)
+           call set_level1(1, ny, nx, current_state%dis_th%data)
       if (current_state%th%active) call copy_level2(nz, ny, nx, th%data)
       do n=1, nq
         call copy_level2(nz, ny, nx, q(n)%data)
-        if (current_state%backscatter) call set_level1(nz, ny, nx, current_state%disq(n)%data)
+        if (current_state%backscatter) call set_level1(1, ny, nx, current_state%disq(n)%data)
       end do
       return
     end if
@@ -85,11 +85,12 @@ contains
       end if
     end if
     current_state%cvis=max(current_state%cvis, cvis_col)
-    call set_level1_region(nz, ny, nx, ys-1, ye+1, xs-1, xe+1, current_state%dis%data)
-    call set_level1_region(nz, ny, nx, ys-1, ye+1, xs-1, xe+1, current_state%dis_th%data)
+    ! dis, dis_th, disq have one level (lowerbc.F90 allocate_applicable_fields)
+    call set_level1_region(1, ny, nx, ys-1, ye+1, xs-1, xe+1, current_state%dis%data)
+    call set_level1_region(1, ny, nx, ys-1, ye+1, xs-1, xe+1, current_state%dis_th%data)
     if (current_state%backscatter) then
       do n=1, nq
-        call set_level1_region(nz, ny, nx, ys-1, ye+1, xs-1, xe+1, current_state%disq(n)%data)
+        call set_level1_region(1, ny, nx, ys-1, ye+1, xs-1, xe+1, current_state%disq(n)%data)
       end do
     end if
     if (single_rank(current_state)) then
@@ -319,9 +320,10 @@ contains
   subroutine simple_level1(nz, ny, nx, backscatter, vis, diff, dis)
     integer, intent(in) :: nz, ny, nx
     logical, intent(in) :: backscatter
-    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: vis, diff, dis
+    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: vis, diff
+    real(kind=FIELD_PRECISION), intent(inout), dimension(1, ny, nx) :: dis   ! one level (lowerbc.F90)
     call set_level1(nz, ny, nx, vis)
     call set_level1(nz, ny, nx, diff)
-    if (backscatter) call set_level1(nz, ny, nx, dis)
+    if (backscatter) call set_level1(1, ny, nx, dis)
   end subroutine simple_level1
 end module gpu_lowerbc_mod

@@ -27,6 +27,7 @@ module fftsolver_gpu_mod
   use fftsolver_gpu_transpose_mod, only : transpose_to_xfast, transpose_to_zfast, transpose_to_xfast_s, &
        transpose_to_zfast_s
   use cudafor, only : cudaStreamSynchronize
+  use gpu_scratch_mod, only : gpu_scratch_get
   implicit none
   private
 
@@ -47,10 +48,12 @@ module fftsolver_gpu_mod
   ! cuFFT plans (z-slab: batch = number of levels I own)
   integer :: plan_fwd = -1, plan_inv = -1
 
-  ! Work arrays (device)
-  real(dp), allocatable :: rwork(:,:,:)     ! (nx, ny, nzs) real levels I own, x fastest
-  complex(dp), allocatable :: cwork(:,:,:)  ! (nkx, ny, nzs) half spectrum of my levels
-  complex(dp), allocatable :: mwork(:,:)    ! (nml, nz) my modes, all levels (multi-GPU only)
+  ! Work arrays (device). Their contents are not needed between solves: they live in the scratch area shared with
+  ! the GPU TVD advection's face fluxes (gpu_scratch_mod) and are taken from it at every solve (bind_work).
+  real(dp), pointer, contiguous :: rwork(:,:,:) => null()     ! (nx, ny, nzs) real levels I own, x fastest
+  complex(dp), pointer, contiguous :: cwork(:,:,:) => null()  ! (nkx, ny, nzs) half spectrum of my levels
+  complex(dp), pointer, contiguous :: mwork(:,:) => null()    ! (nml, nz) my modes, all levels (multi-GPU only)
+  integer :: rdims(3), cdims(3), mdims(2)                    ! their shapes (mdims 0: no mwork)
   real(dp), allocatable :: b1w(:,:)         ! (nml, nz) Thomas 1/pivot, precomputed at init
   real(dp), allocatable :: czav(:), czbv(:), czgv(:)
 
@@ -212,14 +215,14 @@ contains
     deallocate(ckx, cky)
 
     if (direct) then
-      allocate(rwork(1, 1, 1), cwork(nky, nx, nz))
+      rdims = (/ 1, 1, 1 /); cdims = (/ nky, nx, nz /)
     else
-      allocate(rwork(nx, ny, nzs), cwork(nkx, ny, nzs))
+      rdims = (/ nx, ny, nzs /); cdims = (/ nkx, ny, nzs /)
     end if
-    !$acc enter data create(rwork, cwork) copyin(b1w, czav, czbv, czgv)
+    mdims = 0
+    !$acc enter data copyin(b1w, czav, czbv, czgv)
     if (multi) then
-      allocate(mwork(nml, nz))
-      !$acc enter data create(mwork)
+      mdims = (/ nml, nz /)
       call setup_alltoall()
     end if
 
@@ -254,6 +257,7 @@ contains
     integer, intent(in) :: hy, hx
     integer :: istat
 
+    call bind_work()
     call tick(0)
 #ifdef MONC_MIXED
     if (.false.) then
@@ -312,11 +316,12 @@ contains
     if (plan_fwd /= -1) istat = cufftDestroy(plan_fwd)
     if (plan_inv /= -1) istat = cufftDestroy(plan_inv)
     plan_fwd = -1; plan_inv = -1
-    !$acc exit data delete(rwork, cwork, b1w, czav, czbv, czgv)
-    deallocate(rwork, cwork, b1w, czav, czbv, czgv)
-    if (allocated(mwork)) then
-      !$acc exit data delete(mwork)
-      deallocate(mwork, sbuf, rbuf, hsbuf, hrbuf, sc_a, sd_a, rc_a, rd_a, sc_b, sd_b, rc_b, rd_b)
+    !$acc exit data delete(b1w, czav, czbv, czgv)
+    deallocate(b1w, czav, czbv, czgv)
+    nullify(rwork, cwork, mwork)
+    if (multi) then
+      deallocate(sbuf, rbuf, sc_a, sd_a, rc_a, rd_a, sc_b, sd_b, rc_b, rd_b)
+      if (allocated(hsbuf)) deallocate(hsbuf, hrbuf)
     end if
     deallocate(blk_y0, blk_ny, blk_x0, blk_nx, slab_z0, slab_nz, mode_m0, mode_nm)
   end subroutine fftsolver_gpu_finalise
@@ -420,8 +425,23 @@ contains
       sd_b(r) = sd_b(r-1) + sc_b(r-1); rd_b(r) = rd_b(r-1) + rc_b(r-1)
     end do
     n = max(sum(sc_a), sum(rc_a), sum(sc_b), sum(rc_b))
-    allocate(sbuf(n), rbuf(n), hsbuf(n), hrbuf(n))
+    allocate(sbuf(n), rbuf(n))   ! the host copies hsbuf, hrbuf: at the first host-staged exchange
   end subroutine setup_alltoall
+
+  !> rwork, cwork and mwork (multi-GPU) from the shared scratch area, one after the other
+  subroutine bind_work()
+    integer(c_int64_t) :: nr, nc, nm
+    integer(c_intptr_t) :: a
+    type(c_ptr) :: p
+    nr = int(rdims(1), c_int64_t)*rdims(2)*rdims(3)
+    nc = int(cdims(1), c_int64_t)*cdims(2)*cdims(3)
+    nm = int(mdims(1), c_int64_t)*mdims(2)
+    p = gpu_scratch_get(nr + 2*nc + 2*nm)
+    a = transfer(p, a)
+    call c_f_pointer(p, rwork, rdims)
+    call c_f_pointer(transfer(a + 8*nr, p), cwork, cdims)
+    if (nm > 0) call c_f_pointer(transfer(a + 8*nr + 16*nc, p), mwork, mdims)
+  end subroutine bind_work
 
   !> alltoallv on the device buffers sbuf -> rbuf (separate buffers, not in place)
   subroutine exchange(sc, sd, rc, rd)
@@ -434,6 +454,7 @@ contains
       call mpi_alltoallv(sbuf, sc, sd, MPI_DOUBLE_PRECISION, rbuf, rc, rd, MPI_DOUBLE_PRECISION, comm, ierr)
     else
       ns = sum(sc); nr = sum(rc)
+      if (.not. allocated(hsbuf)) allocate(hsbuf(size(sbuf)), hrbuf(size(rbuf)))
       hsbuf(1:ns) = sbuf(1:ns)
       call mpi_alltoallv(hsbuf, sc, sd, MPI_DOUBLE_PRECISION, hrbuf, rc, rd, MPI_DOUBLE_PRECISION, comm, ierr)
       rbuf(1:nr) = hrbuf(1:nr)
