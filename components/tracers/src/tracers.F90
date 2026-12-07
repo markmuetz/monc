@@ -4,7 +4,8 @@ module tracers_mod
 
   !> tracers source code for a new component
        
-  use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH     
+  use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION, STRING_LENGTH
+  use prognostics_mod, only : prognostic_field_type
   use logging_mod, only : LOG_INFO, LOG_ERROR, log_master_log
   use optionsdatabase_mod, only : options_get_integer, options_get_logical, options_get_real, &
        options_get_integer_array, options_get_real_array, options_get_string
@@ -87,160 +88,148 @@ contains
   
 
   !> Reinitialise trajectory tracers to position in model.
+  !!
+  !! The x and y tracers are set to cos and sin of the phase 2*pi*(global index)/(global size), the z tracer to the
+  !! level index (starting at 0), on every point of the local arrays (halos included), so no halo swap is needed. The
+  !! leapfrog offset of each tracer is kept: ztracer becomes the new value plus the old ztracer - tracer, so the
+  !! centred step after the reset sees the same time difference as before it.
+  !! Written as whole-field loops in which each point is independent (reset_pair, reset_height): with OpenACC (the GPU
+  !! port) they run on the device where the fields are, otherwise on the host. The original kept the old offsets in
+  !! two automatic 3-D arrays (diffr_copy, diffi_copy), two fields of stack (3.4 GB per rank at 210 M points) and, on
+  !! the GPU, a host pass over the tracers at each reset. Here each point keeps its offset in a scalar, computed as
+  !! before (ztracer - tracer in the fields' kind, held in DEFAULT_PRECISION), so the values are the same.
   !! @param current_state The current model state
   subroutine reinitialise_trajectories(current_state)
     use science_constants_mod, only : pi
     type(model_state_type), intent(inout), target :: current_state
-    integer :: i, j, k, offset
+    integer :: offset, nz, ny, nx
     REAL(kind=DEFAULT_PRECISION) :: phase_factor
-    REAL(kind=DEFAULT_PRECISION),dimension(current_state%local_grid%size(Z_INDEX)+current_state%local_grid%halo_size(Z_INDEX)*2, &
-                                           current_state%local_grid%size(Y_INDEX)+current_state%local_grid%halo_size(Y_INDEX)*2, &
-                                           current_state%local_grid%size(X_INDEX)+current_state%local_grid%halo_size(X_INDEX)*2) &
-                                           :: diffr_copy, diffi_copy
-      
+
     LOGICAL, PARAMETER :: usecyclic_x=.TRUE., usecyclic_y=.TRUE., usezn=.FALSE.
     INTEGER :: ixr, ixi, iyr, iyi, iz
     REAL :: reinit_time
-    
+
     if (current_state%timestep == 1) then
       reinit_time = current_state%time
     else
       reinit_time = current_state%time + current_state%dtm
-    end if    
+    end if
 
     call log_master_log(LOG_INFO, "[TRACERS] Reinitialise trajectories"//                  &
        " timestep: "//trim(conv_to_string(current_state%timestep))//                       &
        " time: "//trim(conv_to_string(reinit_time,5)) )
-      
+
     ixr = current_state%traj_tracer_index
-    ixi = ixr+1 
-    iyr = ixr+2 
-    iyi = ixr+3 
+    ixi = ixr+1
+    iyr = ixr+2
+    iyi = ixr+3
     iz  = ixr+4
-              
+    nz=size(current_state%tracer(ixr)%data, 1)
+    ny=size(current_state%tracer(ixr)%data, 2)
+    nx=size(current_state%tracer(ixr)%data, 3)
+    ! the height tracer covers levels 1..local_grid%size(Z_INDEX): all the array, as MONC has no z halo
+    if (nz /= current_state%local_grid%size(Z_INDEX)) &
+         call log_master_log(LOG_ERROR, "reinitialise_trajectories: tracers with a z halo are not supported")
+
     if (current_state%tracer(ixr)%active) then
-      diffr_copy = current_state%ztracer(ixr)%data(:,:,:)-current_state%tracer(ixr)%data(:,:,:)
-      diffi_copy = current_state%ztracer(ixi)%data(:,:,:)-current_state%tracer(ixi)%data(:,:,:)
-      ! Start at 0
+      ! global x index of local index i, starting at 0: offset + i
       offset = current_state%local_grid%start(X_INDEX)-1-(1 + current_state%local_grid%halo_size(X_INDEX))
-      if (usecyclic_x) then
-        phase_factor = 2.0_DEFAULT_PRECISION * pi / current_state%global_grid%size(X_INDEX)
-        do i=current_state%local_grid%local_domain_start_index(X_INDEX) - current_state%local_grid%halo_size(X_INDEX),&
-            current_state%local_grid%local_domain_end_index(X_INDEX) + current_state%local_grid%halo_size(X_INDEX)
-          current_state%tracer(ixr)%data(:,:,i) = COS( phase_factor * ( offset + i ) )
-          current_state%ztracer(ixr)%data(:,:,i) = COS( phase_factor * ( offset + i ) )
-          current_state%tracer(ixi)%data(:,:,i) = SIN( phase_factor * ( offset + i ) )
-          current_state%ztracer(ixi)%data(:,:,i) = SIN( phase_factor * ( offset + i ) )
-         end do
-!        end if
-      else
-        ! Start at 0
-        offset = current_state%local_grid%start(X_INDEX) - 1  - current_state%local_grid%halo_size(X_INDEX)- 1 
-        do i = current_state%local_grid%local_domain_start_index(X_INDEX) - current_state%local_grid%halo_size(X_INDEX),&
-               current_state%local_grid%local_domain_end_index(X_INDEX) + current_state%local_grid%halo_size(X_INDEX)
-          current_state%tracer(ixr)%data(:,:,i) = offset + i 
-          current_state%ztracer(ixr)%data(:,:,i) = offset + i 
-          current_state%tracer(ixi)%data(:,:,i) = offset + i 
-          current_state%ztracer(ixi)%data(:,:,i) = offset + i 
-        end do
-      end if
-      current_state%ztracer(ixr)%data(:,:,:) = current_state%tracer(ixr)%data(:,:,:) + diffr_copy
-      current_state%ztracer(ixi)%data(:,:,:) = current_state%tracer(ixi)%data(:,:,:) + diffi_copy
-!        end if
-
-      ! Reset advection fields
-      if (allocated(current_state%tracer(ixr)%flux_previous_y)) then
-        current_state%tracer(ixr)%flux_previous_y(:) = 0.0_DEFAULT_PRECISION
-        current_state%tracer(ixi)%flux_previous_y(:) = 0.0_DEFAULT_PRECISION
-      end if
-      if (allocated(current_state%tracer(ixr)%flux_y_buffer)) then
-        current_state%tracer(ixr)%flux_y_buffer(:) = 0.0_DEFAULT_PRECISION
-        current_state%tracer(ixi)%flux_y_buffer(:) = 0.0_DEFAULT_PRECISION
-      end if
-      if (allocated(current_state%tracer(ixr)%flux_previous_x)) then
-        current_state%tracer(ixr)%flux_previous_x(:,:) = 0.0_DEFAULT_PRECISION
-        current_state%tracer(ixi)%flux_previous_x(:,:) = 0.0_DEFAULT_PRECISION
-      end if
-
+      phase_factor = 2.0_DEFAULT_PRECISION * pi / current_state%global_grid%size(X_INDEX)
+      call reset_pair(nz, ny, nx, .true., usecyclic_x, offset, phase_factor, &
+           current_state%tracer(ixr)%data, current_state%ztracer(ixr)%data, &
+           current_state%tracer(ixi)%data, current_state%ztracer(ixi)%data)
+      call reset_advection_fields(current_state%tracer(ixr))
+      call reset_advection_fields(current_state%tracer(ixi))
     end if !tracer(ixr)%active
-    
+
     if (current_state%tracer(iyr)%active) then
-!        if (.not. current_state%continuation_run) then
-      diffr_copy = current_state%ztracer(iyr)%data(:,:,:)-current_state%tracer(iyr)%data(:,:,:)
-      diffi_copy = current_state%ztracer(iyi)%data(:,:,:)-current_state%tracer(iyi)%data(:,:,:)
-      ! Start at 0
+      ! global y index of local index j, starting at 0: offset + j
       offset = current_state%local_grid%start(Y_INDEX) -1 - (1 + current_state%local_grid%halo_size(Y_INDEX))
-      if (usecyclic_y) then
-!        offset = -current_state%local_grid%start(Y_INDEX) 
-        phase_factor = 2.0_DEFAULT_PRECISION * pi / current_state%global_grid%size(Y_INDEX)
-        do j=current_state%local_grid%local_domain_start_index(Y_INDEX) - current_state%local_grid%halo_size(Y_INDEX), &
-             current_state%local_grid%local_domain_end_index(Y_INDEX) + current_state%local_grid%halo_size(Y_INDEX)
-          current_state%tracer(iyr)%data(:,j,:) = COS( phase_factor * ( offset + j ) )
-          current_state%ztracer(iyr)%data(:,j,:) = COS( phase_factor * ( offset + j ) )
-          current_state%tracer(iyi)%data(:,j,:) = SIN( phase_factor * ( offset + j ) )
-          current_state%ztracer(iyi)%data(:,j,:) = SIN( phase_factor * ( offset + j ) )
-        end do
-      else
-        do j=current_state%local_grid%local_domain_start_index(Y_INDEX) - current_state%local_grid%halo_size(Y_INDEX), &
-             current_state%local_grid%local_domain_end_index(Y_INDEX) + current_state%local_grid%halo_size(Y_INDEX)
-          current_state%tracer(iyr)%data(:,j,:) = offset + j
-          current_state%ztracer(iyr)%data(:,j,:) = offset + j
-          current_state%tracer(iyi)%data(:,j,:) = offset + j 
-          current_state%ztracer(iyi)%data(:,j,:) = offset + j 
-        end do
-      end if
-      current_state%ztracer(iyr)%data(:,:,:) = current_state%tracer(iyr)%data(:,:,:) + diffr_copy
-      current_state%ztracer(iyi)%data(:,:,:) = current_state%tracer(iyi)%data(:,:,:) + diffi_copy
-!        end if
-
-      ! Reset advection fields
-      if (allocated(current_state%tracer(iyr)%flux_previous_y)) then
-        current_state%tracer(iyr)%flux_previous_y(:) = 0.0_DEFAULT_PRECISION
-        current_state%tracer(iyi)%flux_previous_y(:) = 0.0_DEFAULT_PRECISION
-      end if
-      if (allocated(current_state%tracer(iyr)%flux_y_buffer)) then
-        current_state%tracer(iyr)%flux_y_buffer(:) = 0.0_DEFAULT_PRECISION
-        current_state%tracer(iyi)%flux_y_buffer(:) = 0.0_DEFAULT_PRECISION
-      end if
-      if (allocated(current_state%tracer(iyr)%flux_previous_x)) then
-        current_state%tracer(iyr)%flux_previous_x(:,:) = 0.0_DEFAULT_PRECISION
-        current_state%tracer(iyi)%flux_previous_x(:,:) = 0.0_DEFAULT_PRECISION
-      end if
-
+      phase_factor = 2.0_DEFAULT_PRECISION * pi / current_state%global_grid%size(Y_INDEX)
+      call reset_pair(nz, ny, nx, .false., usecyclic_y, offset, phase_factor, &
+           current_state%tracer(iyr)%data, current_state%ztracer(iyr)%data, &
+           current_state%tracer(iyi)%data, current_state%ztracer(iyi)%data)
+      call reset_advection_fields(current_state%tracer(iyr))
+      call reset_advection_fields(current_state%tracer(iyi))
     end if !tracer(iyr)%active
-    
+
     if (current_state%tracer(iz)%active)then
-!        if (.not. current_state%continuation_run) then
-      diffr_copy = current_state%ztracer(iz)%data(:,:,:)-current_state%tracer(iz)%data(:,:,:)
-      if (usezn) then      
-        do i=current_state%local_grid%local_domain_start_index(X_INDEX), current_state%local_grid%local_domain_end_index(X_INDEX)
-          do j=current_state%local_grid%local_domain_start_index(Y_INDEX), current_state%local_grid%local_domain_end_index(Y_INDEX)  
-            current_state%tracer(iz)%data(:,j,i) = current_state%global_grid%configuration%vertical%zn(:)
-            current_state%ztracer(iz)%data(:,j,i) = current_state%global_grid%configuration%vertical%zn(:)
-          end do
-        end do
-      else
-        ! start at 0 
-        offset = -1
-        do k = 1, current_state%local_grid%size(Z_INDEX)           
-          current_state%tracer(iz)%data(k,:,:) = offset + k
-          current_state%ztracer(iz)%data(k,:,:) = offset + k
-        end do
-      end if
-      current_state%ztracer(iz)%data(:,:,:) = current_state%tracer(iz)%data(:,:,:) + diffr_copy
-!        end if
-
-      ! Reset advection fields
-      if (allocated(current_state%tracer(iz)%flux_previous_y)) &
-        current_state%tracer(iz)%flux_previous_y(:) = 0.0_DEFAULT_PRECISION
-      if (allocated(current_state%tracer(iz)%flux_y_buffer)) &
-        current_state%tracer(iz)%flux_y_buffer(:) = 0.0_DEFAULT_PRECISION
-      if (allocated(current_state%tracer(iz)%flux_previous_x)) &
-        current_state%tracer(iz)%flux_previous_x(:,:) = 0.0_DEFAULT_PRECISION
-
+      call reset_height(nz, ny, nx, current_state%local_grid%local_domain_start_index(Y_INDEX), &
+           current_state%local_grid%local_domain_end_index(Y_INDEX), &
+           current_state%local_grid%local_domain_start_index(X_INDEX), &
+           current_state%local_grid%local_domain_end_index(X_INDEX), usezn, &
+           current_state%global_grid%configuration%vertical%zn, &
+           current_state%tracer(iz)%data, current_state%ztracer(iz)%data)
+      call reset_advection_fields(current_state%tracer(iz))
     end if !tracer(iz)%active
-    
+
   end subroutine reinitialise_trajectories
+
+  !> One horizontal pair (xr, xi along x, or yr, yi along y) at every point: the new values at position p = offset +
+  !! (local index along the axis) are cos and sin of phase_factor*p (cyclic) or p itself; then ztracer = tracer + the
+  !! old ztracer - tracer
+  subroutine reset_pair(nz, ny, nx, along_x, cyclic, offset, phase_factor, tr, ztr, ti, zti)
+    integer, intent(in) :: nz, ny, nx, offset
+    logical, intent(in) :: along_x, cyclic
+    REAL(kind=DEFAULT_PRECISION), intent(in) :: phase_factor
+    REAL(kind=FIELD_PRECISION), dimension(nz, ny, nx), intent(inout) :: tr, ztr, ti, zti
+    integer :: i, j, k, p
+    REAL(kind=DEFAULT_PRECISION) :: diffr, diffi
+
+    !$acc parallel loop collapse(3) default(present) private(p, diffr, diffi)
+    do i=1, nx
+      do j=1, ny
+        do k=1, nz
+          p = offset + merge(i, j, along_x)
+          diffr = ztr(k,j,i) - tr(k,j,i)
+          diffi = zti(k,j,i) - ti(k,j,i)
+          if (cyclic) then
+            tr(k,j,i) = COS( phase_factor * p )
+            ti(k,j,i) = SIN( phase_factor * p )
+          else
+            tr(k,j,i) = p
+            ti(k,j,i) = p
+          end if
+          ztr(k,j,i) = tr(k,j,i) + diffr
+          zti(k,j,i) = ti(k,j,i) + diffi
+        end do
+      end do
+    end do
+  end subroutine reset_pair
+
+  !> The height tracer: level index k-1 at every point, or with use_zn the height zn(k) on the interior columns ys..ye,
+  !! xs..xe (the halo columns keep their values); then ztracer = tracer + the old ztracer - tracer everywhere
+  subroutine reset_height(nz, ny, nx, ys, ye, xs, xe, use_zn, zn, tr, ztr)
+    integer, intent(in) :: nz, ny, nx, ys, ye, xs, xe
+    logical, intent(in) :: use_zn
+    REAL(kind=DEFAULT_PRECISION), dimension(nz), intent(in) :: zn
+    REAL(kind=FIELD_PRECISION), dimension(nz, ny, nx), intent(inout) :: tr, ztr
+    integer :: i, j, k
+    REAL(kind=DEFAULT_PRECISION) :: diff
+
+    !$acc parallel loop collapse(3) default(present) private(diff)
+    do i=1, nx
+      do j=1, ny
+        do k=1, nz
+          diff = ztr(k,j,i) - tr(k,j,i)
+          if (.not. use_zn) then
+            tr(k,j,i) = k - 1
+          else if (j >= ys .and. j <= ye .and. i >= xs .and. i <= xe) then
+            tr(k,j,i) = zn(k)
+          end if
+          ztr(k,j,i) = tr(k,j,i) + diff
+        end do
+      end do
+    end do
+  end subroutine reset_height
+
+  !> Clears the fluxes that the (CPU) TVD advection carries from one column to the next for this field
+  subroutine reset_advection_fields(field)
+    type(prognostic_field_type), intent(inout) :: field
+    if (allocated(field%flux_previous_y)) field%flux_previous_y(:) = 0.0_DEFAULT_PRECISION
+    if (allocated(field%flux_y_buffer)) field%flux_y_buffer(:) = 0.0_DEFAULT_PRECISION
+    if (allocated(field%flux_previous_x)) field%flux_previous_x(:,:) = 0.0_DEFAULT_PRECISION
+  end subroutine reset_advection_fields
   
   !> Get tracer options.
   !! @param current_state The current model state

@@ -2,9 +2,21 @@
 !!
 !! Put "snapshot" in the last (entire) group. One file per MONC rank and output time, interior points only:
 !!   <snapshot_dir>/snap_<t:06d>_r<rank:04d>.nc   (t = model time at the end of the step, rounded to seconds)
-!! Variables (NetCDF dims as seen from C/Python: x, y, z, i.e. Fortran (z, y, x)): u v w th p, q_<n>, and with
-!! snapshot_full=.true. also zu zv zw zth zq_<n> (for bit comparisons); 1D zn, z, thref, prefn; attributes time,
-!! timestep, dtm, ugal, vgal, x_start, y_start (global index of the first interior point), dx, dy.
+!! Variables (NetCDF dims as seen from C/Python: x, y, z, i.e. Fortran (z, y, x)): u v w th p, q_<n>, tracer_<n>
+!! (attribute tracer_name: traj_xr, ..., rad<m>), and with snapshot_full=.true. also zu zv zw zth zq_<n> ztracer_<n>
+!! (for bit comparisons); 1D zn, z, thref, prefn; attributes time, timestep, dtm, ugal, vgal, x_start, y_start (global
+!! index of the first interior point), dx, dy.
+!!
+!! Trajectory tracers (tracers_enabled, trajectories_enabled): without the IO server, this component's time-based
+!! snapshots are the 3-D tracer output, so it also does the trajectory reset that MONC's iobridge does after sending
+!! "3d_tracer_data" (iobridge.F90 pack_send_buffer): right after writing a time-based snapshot, if
+!! mod(nint(time+dtm), traj_interval) == 0, reinitialise_trajectories (tracers.F90) and reinit_tracer=.true. Same rule
+!! and same point in the step as there: the fields written are those just before the reset. With the IO server on,
+!! iobridge does it and this component does not. Step-labelled snapshots (snapshot_steps) never reset: they are
+!! comparison output, not the model's 3-D output. traj_interval is a time (s): set snapshot_interval to it or to a
+!! divisor of it, and use a dtm that lands on it (the GPU path has time_basis=.false.: dt is not shortened to land on
+!! output times); a time-based snapshot that should reset but whose nint(time+dtm) misses a multiple of
+!! traj_interval is reported in the log.
 !! Options:
 !!   snapshot_dir="snap"          output directory (must exist)
 !!   snapshot_interval=600.       first cadence (s); 0 disables time-based output
@@ -22,6 +34,7 @@ module snapshot_mod
        options_get_integer, options_get_array_size
   use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
   use conversions_mod, only : conv_to_string
+  use tracers_mod, only : reinitialise_trajectories, traj_interval, get_tracer_name
   use netcdf
   implicit none
 
@@ -93,11 +106,34 @@ contains
       write(fname, "(a,a,i6.6,a,i4.4,a)") trim(snap_dir), "/snap_", nint(next_time), "_r", &
            current_state%parallel%my_rank, ".nc"
       call write_snapshot(current_state, fname, t_end)
+      if (current_state%traj_tracer_index > 0 .and. .not. current_state%io_server_enabled) &
+           call trajectory_reset(current_state, t_end, next_time)
       do while (next_time <= t_end + 1.0e-6)
         next_time=next_time+merge(interval1, interval2, next_time < switch_time)
       end do
     end if
   end subroutine timestep_callback
+
+  !> After a time-based snapshot (written for the output time out_time, at the end of a step at model time t_end): the
+  !! trajectory reset by iobridge.F90's rule (see the module comment), with its log line from reinitialise_trajectories
+  subroutine trajectory_reset(current_state, t_end, out_time)
+    type(model_state_type), target, intent(inout) :: current_state
+    real(kind=DEFAULT_PRECISION), intent(in) :: t_end, out_time
+    double precision :: t0
+    double precision, external :: mpi_wtime
+
+    if (mod(nint(t_end), traj_interval) == 0) then
+      t0=mpi_wtime()
+      call reinitialise_trajectories(current_state)   ! its kernels are synchronous: the time is the reset's
+      current_state%reinit_tracer=.true.
+      call log_master_log(LOG_INFO, "snapshot: trajectory reset took "// &
+           trim(conv_to_string(real((mpi_wtime()-t0)*1.0d3)))//" ms")
+    else if (mod(nint(out_time), traj_interval) == 0) then
+      call log_master_log(LOG_INFO, "snapshot: no trajectory reset at the output time "// &
+           trim(conv_to_string(real(out_time)))//": the step ends at "//trim(conv_to_string(real(t_end)))// &
+           " (iobridge's rule needs nint(time+dtm) a multiple of traj_interval)")
+    end if
+  end subroutine trajectory_reset
 
   subroutine write_snapshot(current_state, fname, t_end)
     type(model_state_type), target, intent(inout) :: current_state
@@ -138,7 +174,7 @@ contains
       call put3(ncid, "q_"//trim(conv_to_string(n)), current_state%q(n)%data)
     end do
     do n=1, current_state%n_tracers
-      call put3(ncid, "tracer_"//trim(conv_to_string(n)), current_state%tracer(n)%data)
+      call put3(ncid, "tracer_"//trim(conv_to_string(n)), current_state%tracer(n)%data, tracer_name(n))
     end do
     if (full) then
       call put3(ncid, "zu", current_state%zu%data)
@@ -148,17 +184,22 @@ contains
       do n=1, current_state%number_q_fields
         call put3(ncid, "zq_"//trim(conv_to_string(n)), current_state%zq(n)%data)
       end do
+      do n=1, current_state%n_tracers
+        call put3(ncid, "ztracer_"//trim(conv_to_string(n)), current_state%ztracer(n)%data, tracer_name(n))
+      end do
     end if
     call check(nf90_close(ncid))
   contains
-    subroutine put3(ncid, name, a)
+    subroutine put3(ncid, name, a, tname)
       integer, intent(in) :: ncid
       character(len=*), intent(in) :: name
       real(kind=FIELD_PRECISION), dimension(:,:,:), intent(inout) :: a
+      character(len=*), intent(in), optional :: tname
       integer :: varid
       !$acc update host(a)
       call check(nf90_redef(ncid))
       call check(nf90_def_var(ncid, name, NF90_DOUBLE, (/dz, dy, dx/), varid))
+      if (present(tname)) call check(nf90_put_att(ncid, varid, "tracer_name", trim(tname)))
       call check(nf90_enddef(ncid))
       call check(nf90_put_var(ncid, varid, a(:, ys:ye, xs:xe)))
     end subroutine put3
@@ -172,6 +213,11 @@ contains
       call check(nf90_enddef(ncid))
       call check(nf90_put_var(ncid, varid, a))
     end subroutine put1
+    character(len=STRING_LENGTH) function tracer_name(n)
+      integer, intent(in) :: n
+      tracer_name=get_tracer_name(n, current_state%traj_tracer_index, current_state%radioactive_tracer_index, &
+           current_state%n_radioactive_tracers, current_state%n_tracers)
+    end function tracer_name
   end subroutine write_snapshot
 
   subroutine check(status)

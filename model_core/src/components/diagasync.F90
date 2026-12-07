@@ -126,6 +126,13 @@ module diag_async_mod
       integer(c_size_t), value :: count
       integer(c_int), value :: kind
     end function cudaMemcpyAsync
+    integer(c_int) function cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream) &
+         bind(c, name="cudaMemcpy2DAsync")
+      import :: c_ptr, c_size_t, c_int
+      type(c_ptr), value :: dst, src, stream
+      integer(c_size_t), value :: dpitch, spitch, width, height
+      integer(c_int), value :: kind
+    end function cudaMemcpy2DAsync
     integer(c_int) function cudaStreamCreateWithFlags(stream, flags) bind(c, name="cudaStreamCreateWithFlags")
       import :: c_ptr, c_int
       type(c_ptr), intent(out) :: stream
@@ -382,8 +389,11 @@ contains
     do n=1, size(dstate%q)
       call copy_field(cs%q(n), dstate%q(n))
     end do
-    do n=1, size(dstate%tracer)   ! scalar_diagnostics' surface tracer fluxes
-      call copy_field(cs%tracer(n), dstate%tracer(n)); call copy_field(cs%ztracer(n), dstate%ztracer(n))
+    ! tracers: only scalar_diagnostics reads them (surface fluxes, levels 1 and 2); no diagnostic reads tracer
+    ! profiles. So only those two levels are copied: with the five trajectory tracers, whole fields would add
+    ! 2 x 5 x (copy array + staging buffer) = 20 fields of host memory.
+    do n=1, size(dstate%tracer)
+      call copy_field(cs%tracer(n), dstate%tracer(n), 2); call copy_field(cs%ztracer(n), dstate%ztracer(n), 2)
     end do
 #ifdef MONC_CUDA_MEMCPY
     rc=cudaStreamSynchronize(copy_stream)   ! copied (or staged) before the main thread's next kernels change the fields
@@ -455,13 +465,17 @@ contains
     end do
   end subroutine copy_profile
 
-  !> dst (dstate's field) = src (the model's field). dst's array is allocated at the first sample, kept for the run
-  !! and resident on the host. GPU builds only stage the values here (into a page-locked host buffer, or with
-  !! diag_async_stage_on_gpu device-to-device; asynchronous on copy_stream); the thread fetches them into dst's array
-  !! (fetch_staged_fields).
-  subroutine copy_field(src, dst)
+  !> dst (dstate's field) = src (the model's field), or with nlev its lowest nlev levels only. dst's array is
+  !! allocated at the first sample, kept for the run and resident on the host. GPU builds only stage the values here
+  !! (into a page-locked host buffer, or with diag_async_stage_on_gpu device-to-device; asynchronous on
+  !! copy_stream); the thread copies them into dst's array (fetch_staged_fields). The lowest levels of a column are
+  !! contiguous, so with nlev a strided (2-D) copy gathers them, packed as dst holds them.
+  subroutine copy_field(src, dst, nlev)
     type(prognostic_field_type), target, intent(in) :: src
     type(prognostic_field_type), target, intent(inout) :: dst
+    integer, intent(in), optional :: nlev
+    integer :: nk, k0, i, j, k
+    integer(c_size_t) :: esize, ncols
     integer(c_int) :: rc
     type(c_ptr) :: pz   ! memset's result (unused)
     double precision :: t0
@@ -469,11 +483,14 @@ contains
 
     dst%active=src%active; dst%halo_allocated=src%halo_allocated; dst%grid=src%grid
     if (.not. allocated(src%data)) return
+    k0=lbound(src%data,1)
+    nk=size(src%data,1)
+    if (present(nlev)) nk=min(nlev, nk)
     if (allocated(dst%data)) then
-      if (any(shape(dst%data) /= shape(src%data))) call log_master_log(LOG_ERROR, "diag_async: field shape changed")
+      if (size(dst%data,1) /= nk .or. size(dst%data,2) /= size(src%data,2) .or. size(dst%data,3) /= size(src%data,3)) &
+           call log_master_log(LOG_ERROR, "diag_async: field shape changed")
     else
-      allocate(dst%data(lbound(src%data,1):ubound(src%data,1), lbound(src%data,2):ubound(src%data,2), &
-           lbound(src%data,3):ubound(src%data,3)))
+      allocate(dst%data(k0:k0+nk-1, lbound(src%data,2):ubound(src%data,2), lbound(src%data,3):ubound(src%data,3)))
 #ifdef MONC_CUDA_MEMCPY
       ! first touch on the host with a libc memset: built with -cuda, the assignment dst%data=0 is a managed memset
       ! (pgf90_man_memset4v) that populates the pages in GPU memory, one field of GPU memory per copy array (measured,
@@ -488,8 +505,10 @@ contains
 #ifdef MONC_CUDA_MEMCPY
     if (nstaged == MAX_FIELDS) call log_master_log(LOG_ERROR, "diag_async: too many fields")
     nstaged=nstaged+1
+    esize=int(storage_size(src%data)/8, c_size_t)
+    ncols=int(size(src%data,2), c_size_t)*int(size(src%data,3), c_size_t)
     associate(f => staged(nstaged))
-      f%nbytes=int(size(src%data), c_size_t)*int(storage_size(src%data)/8, c_size_t)
+      f%nbytes=int(nk, c_size_t)*ncols*esize
       f%host=c_loc(dst%data)
       if (.not. stage_on_gpu) then
         ! into a page-locked staging buffer on the main thread (make_copy waits for it); the thread copies it on
@@ -497,18 +516,38 @@ contains
           rc=cudaMallocHost(f%pinned, f%nbytes)
           if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: cudaMallocHost of a staging buffer failed")
         end if
-        rc=cudaMemcpyAsync(f%pinned, c_loc(src%data), f%nbytes, CUDA_DEFAULT, copy_stream)
+        rc=stage(f%pinned, CUDA_DEFAULT)
         if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: device-to-host copy failed")
       else if (.not. c_associated(f%device)) then
         rc=cudaMalloc(f%device, f%nbytes)
         if (rc /= 0) call log_master_log(LOG_ERROR, "diag_async: cudaMalloc of a staging buffer failed")
       end if
-      if (stage_on_gpu) rc=cudaMemcpyAsync(f%device, c_loc(src%data), f%nbytes, CUDA_DEVICE_TO_DEVICE, copy_stream)
+      if (stage_on_gpu) rc=stage(f%device, CUDA_DEVICE_TO_DEVICE)
     end associate
 #else
-    dst%data=src%data
+    do i=lbound(src%data,3), ubound(src%data,3)
+      do j=lbound(src%data,2), ubound(src%data,2)
+        do k=k0, k0+nk-1
+          dst%data(k,j,i)=src%data(k,j,i)
+        end do
+      end do
+    end do
 #endif
     memcpy_secs=memcpy_secs+(mpi_wtime()-t0)
+#ifdef MONC_CUDA_MEMCPY
+  contains
+    !> The copy of the field (all levels: one block; nlev: the lowest nk of each column) into a staging buffer
+    integer(c_int) function stage(buffer, direction)
+      type(c_ptr), intent(in) :: buffer
+      integer(c_int), intent(in) :: direction
+      if (nk == size(src%data,1)) then
+        stage=cudaMemcpyAsync(buffer, c_loc(src%data), int(nk, c_size_t)*ncols*esize, direction, copy_stream)
+      else
+        stage=cudaMemcpy2DAsync(buffer, int(nk, c_size_t)*esize, c_loc(src%data), &
+             int(size(src%data,1), c_size_t)*esize, int(nk, c_size_t)*esize, ncols, direction, copy_stream)
+      end if
+    end function stage
+#endif
   end subroutine copy_field
 
   !> Diagnostics thread, GPU builds: copies the staged fields into the host copy arrays (a host memcpy from the
