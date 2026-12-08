@@ -1,0 +1,171 @@
+# Equilibrium shallow cumulus (eqShCu), 25 m, 30 x 30 x 3.5 km (1200^2 x 137, stretched grid), 12 h.
+# An existing CPU setup, adapted to the GPU port (gpu_dyn). Tests: prescribed surface VALUES (fixed surface
+# temperature 300 K, saturated surface) in lower_bc / set_consistent_lowbc, constant forcing given as temperature
+# and specific humidity tendencies, local subsidence, coriolis, damping, stretched vertical grid with z_size=137.
+# Differences from the original CPU setup (all on purpose):
+#   - FFT pressure solver instead of the iterative solver (the GPU port has no iterative solver);
+#   - no IO server / iobridge (not supported by the nvfortran build): profiles and scalars via diag_writer
+#     (instantaneous samples every diag_writer_interval steps, domain means and 600 s averages afterwards with
+#     a post-processing script), 3D prognostics via the snapshot component, every 600 s from 6 h;
+#     time_basis=.false. (time_basis needs the iobridge; the original run adjusts dt to hit its 10 s
+#     sampling times); flux_budget off (its terms are not computed on the GPU path);
+#   - restart dumps by the checkpointer every checkpoint_frequency steps; walltime limit off.
+# Note: the original file sets "surface_humiditys" (sic), which MONC does not read: with no surface_humidities
+# the surface is saturated (qsaturation at the surface temperature and pressure), i.e. the intended 100 % RH.
+# Galilean transformation off, as the original run. Small check variant: eqshcu_small.mcf.
+global_configuration=global_config
+fftsolver_enabled=.true.
+iterativesolver_enabled=.false.
+pw_advection_enabled=.true.
+simplesetup_enabled=.true.
+smagorinsky_enabled=.true.
+lower_bc_enabled=.true.
+setfluxlook_enabled=.true.
+viscosity_enabled=.true.
+diffusion_enabled=.true.
+simplecloud_enabled=.true.
+coriolis_enabled=.true.
+damping_enabled=.true.
+forcing_enabled=.true.
+randomnoise_enabled=.true.
+mean_profiles_enabled=.true.
+th_advection_enabled=.true.
+l_thoff=.true.
+tracers_enabled=.false.
+trajectories_enabled=.false.
+radioactive_tracers_enabled=.false.
+use_mixing_length_param=.false.
+smag-subb=40.0
+smag-subc=16.0
+l_lem_dissipation_rate=.false.
+shallow_convection_enabled=.false.
+display_synopsis_frequency=100
+termination_time=43200.
+l_constant_dtm=.false.
+dtm=1.0
+logging=3
+
+# GPU port: whole-field kernels for every component that has one
+gpu_dyn_enabled=.true.
+gpu_components=all
+subgrid_group_type=interchange
+dynamics_group_type=interchange
+pressure-terms_group_type=interchange
+
+# output without the IO server
+enable_io_server=.false.
+iobridge_enabled=.false.
+ioserver_configuration_file="io/io_cfg_files/paracon_data_write_2file_tracer.xml"
+time_basis=.false.
+only_compute_on_sample_timestep=.true.
+scalar_diagnostics_enabled=.true.
+profile_diagnostics_enabled=.true.
+subgrid_profile_diagnostics_enabled=.true.
+flux_budget_enabled=.false.
+diag_writer_enabled=.true.
+diag_writer_file="diagnostic_files/diag"
+diag_writer_interval=120
+diag_async=.true.
+snapshot_enabled=.true.
+snapshot_dir="snap"
+snapshot_interval=21600.
+snapshot_switch_time=21600.
+snapshot_interval2=600.
+checkpointer_enabled=.true.
+checkpoint_sequential_write=.true.
+checkpoint_internal_write=always
+checkpoint_unique_per_dump=.true.
+checkpoint_file="checkpoint_files/dump.nc"
+checkpoint_frequency=20000
+check_walltime_frequency=1000000
+walltime_limit=none
+
+advection_flow_fields=pw
+advection_theta_field=tvd
+advection_q_fields=tvd
+cfl_frequency=10
+cfl_rincmax=0.15
+cfl_cvismax=0.5
+cfl_cvelmax=0.5
+cfl_dtmmax=0.5
+cfl_dtmmin=0.001
+cfl_monitor=.true.
+galilean_transformation=.false.
+enable_theta=.true.
+number_q_fields=2
+use_anelastic_equations=.true.
+origional_vertical_grid_setup=.true.
+passive_th=.false.
+passive_q=.false.
+backscatter=.false.
+use_viscosity_and_diffusion=.true.
+thref0=300.0
+surface_pressure=100000.
+surface_reference_pressure=100000.
+zztop=3500.0
+nsmth=40
+x_size=1200
+y_size=1200
+z_size=137
+dxx=25
+dyy=25
+kgd=1,125,133,137
+hgd=0.0,2480.0,3000.0,3500.0
+max_height_cloud=3200.
+l_init_pl_theta=.true.
+z_init_pl_theta=0.0, 520.0, 1480., 1998., 3500.
+f_init_pl_theta=299.42, 299.42, 303.91, 310.81, 312.31
+l_init_pl_u=.true.
+z_init_pl_u=0.0, 3000., 3500.
+f_init_pl_u=8.75, 8.75, 8.75
+l_init_pl_v=.false.
+l_init_pl_q=.true.
+names_init_pl_q=vapour
+z_init_pl_q=0.0, 520.0, 1480., 1998., 3500.
+f_init_pl_q=16.830e-3, 16.867e-3, 11.782e-3, 4.2037e-3, 2.0826e-3
+l_matchthref=.true.
+l_rand_pl_theta=.true.
+z_rand_pl_theta=0.0, 500.0, 501.0, 3200.
+f_rand_pl_theta=0.5, 0.5, 0.0001, 0.0001
+z0=2.0e-4
+z0th=2.0e-4
+fcoriol=0.0000376
+baroclinicity_use_geostrophic_shear=.false.
+geostrophic_wind_rate_of_change_in_x=0.0
+geostrophic_wind_rate_of_change_in_y=0.0
+surface_geostrophic_wind_x=10.
+surface_geostrophic_wind_y=0.0
+dmptim=0.001
+zdmp=2300.0
+hdmp=2000.0
+l_subs_pl_theta=.true.
+l_subs_pl_q=.true.
+z_subs_pl=0.0, 1500.0, 1998.0, 3500.0
+f_subs_pl=0.0, -0.0065, 0.0, 0.0
+subsidence_input_type=1
+subsidence_local_theta=.true.
+subsidence_local_q=.true.
+l_constant_forcing_theta=.true.
+l_constant_forcing_q=.true.
+l_constant_forcing_u=.false.
+l_constant_forcing_v=.false.
+units_theta_force=K/day
+l_constant_forcing_theta_height=.true.
+z_force_pl_theta=0.0, 520.0, 1500.0, 1998.0, 3500.0
+f_force_pl_theta=-2.8337, -2.8337, -1.7945, 0.0, 0.0
+units_q_force=g/kg/day
+names_constant_forcing_q=vapour
+z_force_pl_q=0.0, 312.0, 520.0, 3500.0
+f_force_pl_q=-1.9918, -1.9918, 0.0, 0.0
+convert_input_theta_from_temperature=.true.
+convert_input_specific_to_mixingratio=.true.
+constant_forcing_type_theta=0
+constant_forcing_type_q=0
+constant_forcing_type_u=0
+constant_forcing_type_v=0
+use_surface_boundary_conditions=.true.
+use_time_varying_surface_values=.false.
+surface_boundary_input_times=0
+type_of_surface_boundary_conditions=1
+surface_temperatures=300.0
+surface_humiditys=100.0

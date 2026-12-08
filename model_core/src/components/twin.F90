@@ -17,7 +17,9 @@ module twin_mod
   use state_mod, only : model_state_type
   use prognostics_mod, only : prognostic_field_type
   use collections_mod, only : hashmap_type
-  use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_integer, options_get_real
+  use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_integer, options_get_real, &
+       options_get_logical
+  use grids_mod, only : X_INDEX, Y_INDEX
   use conversions_mod, only : conv_to_string
   implicit none
 
@@ -42,6 +44,8 @@ module twin_mod
   character(len=STRING_LENGTH), save :: cur_name
   integer, save :: cur_step
   logical, save :: do_print
+  logical, save :: where_on=.false.   ! twin_where: where 3D differences are (halo columns, k=1, top, interior)
+  integer, save :: hy=0, hx=0
 
   public init_twin, twin_begin, twin_after_cpu, twin_after_gpu
 contains
@@ -55,6 +59,7 @@ contains
          print_every=options_get_integer(options_database, "twin_print_every")
     if (options_has_key(options_database, "twin_nover_tol")) &
          nover_tol=options_get_real(options_database, "twin_nover_tol")
+    if (options_has_key(options_database, "twin_where")) where_on=options_get_logical(options_database, "twin_where")
   end subroutine init_twin
 
   !> Before the CPU callback: save the input state
@@ -246,6 +251,7 @@ contains
     !$acc wait
     cur_name=name
     cur_step=current_state%timestep
+    hy=current_state%local_grid%halo_size(Y_INDEX); hx=current_state%local_grid%halo_size(X_INDEX)
     do_print=current_state%parallel%my_rank == 0 .and. mod(current_state%timestep, max(print_every, 1)) == 0
     worst_rel=0.0_DEFAULT_PRECISION
     nfields_diff=0
@@ -359,7 +365,43 @@ contains
     call report(field, real(maxval(abs(a-b)), kind=DEFAULT_PRECISION), real(maxval(abs(a)), kind=DEFAULT_PRECISION), &
          count(a /= b), count(real(abs(a-b), kind=DEFAULT_PRECISION) > &
          nover_tol*real(maxval(abs(a)), kind=DEFAULT_PRECISION)))
+    if (where_on .and. do_print .and. any(a /= b)) call where_3d(a, b, field)
   end subroutine cmp_3d
+
+  !> twin_where=.true.: counts of differing points by region and the first few points (k, j, i; cpu, gpu)
+  subroutine where_3d(a, b, field)
+    real(kind=FIELD_PRECISION), dimension(:,:,:), intent(in) :: a, b
+    character(len=*), intent(in) :: field
+    integer :: i, j, k, nz, ny, nx, nhalo, nk1, nktop, nint, nshown
+    logical :: halo
+    nz=size(a, 1); ny=size(a, 2); nx=size(a, 3)
+    nhalo=0; nk1=0; nktop=0; nint=0; nshown=0
+    do i=1, nx
+      do j=1, ny
+        halo=j <= hy .or. j > ny-hy .or. i <= hx .or. i > nx-hx
+        do k=1, nz
+          if (a(k,j,i) /= b(k,j,i)) then
+            if (halo) then
+              nhalo=nhalo+1
+            else if (k == 1) then
+              nk1=nk1+1
+            else if (k == nz) then
+              nktop=nktop+1
+            else
+              nint=nint+1
+              if (nshown < 5) then
+                nshown=nshown+1
+                print "(a,i8,1x,a,1x,a,a,3i5,2es14.6)", "TWINWHERE ", cur_step, trim(cur_name), trim(field), &
+                     " interior k,j,i=", k, j, i, a(k,j,i), b(k,j,i)
+              end if
+            end if
+          end if
+        end do
+      end do
+    end do
+    print "(a,i8,1x,a,1x,a,a,i9,a,i9,a,i9,a,i9)", "TWINWHERE ", cur_step, trim(cur_name), trim(field), &
+         " halo_columns=", nhalo, " k1=", nk1, " ktop=", nktop, " interior=", nint
+  end subroutine where_3d
 
   subroutine cmp_2d(a, b, field)
     real(kind=DEFAULT_PRECISION), dimension(:,:), allocatable, intent(in) :: a, b

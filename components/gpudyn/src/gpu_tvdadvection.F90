@@ -30,6 +30,12 @@
 !! field are copied into tvd_dgs_terms (adv_th_dgs, adv_q_dgs), as the original stores flux_z per column; from these
 !! profile_diagnostics forms the resolved advective fluxes (wtheta_ad_total_local, wqv_ad_total_local, ...). fz(1) is
 !! never written (the shared scratch area holds other data there), so the copy sets level 1 to zero.
+!!
+!! Limiter diagnostic (gpu_tvd_limstats_interval=N, default 0 = off): on steps with mod(timestep, N) == 0, per level,
+!! face direction and field, how many faces are flat / local extrema (upwind value) / clipped by the limiter /
+!! unlimited, and the face-value change the limiter makes (gpu_tvdstats.F90). Summed over ranks; rank 0 appends them
+!! to a text file (gpu_tvd_limstats_file, default tvd_limstats.txt, in the run directory; format in its header). The
+!! diagnostic writes no model array, so the fields are the same with it on or off. Theta and q only (not tracers).
 module gpu_tvdadvection_mod
   use, intrinsic :: iso_c_binding, only : c_ptr, c_f_pointer, c_int64_t, c_intptr_t
   use gpu_scratch_mod, only : gpu_scratch_get
@@ -42,11 +48,14 @@ module gpu_tvdadvection_mod
   use gpu_ultimateflux_mod, only : ultflx
   use gpu_tvdflux_mod, only : tvd_face_fluxes
   use tvdadvection_mod, only : advect_flow, advect_th, advect_q, advect_tracer
-  use optionsdatabase_mod, only : options_has_key, options_get_logical
+  use optionsdatabase_mod, only : options_has_key, options_get_logical, options_get_integer, options_get_string
   use gpu_halo_mod, only : exchange_shift
   use def_tvd_diagnostic_terms, only : tvd_dgs_terms, allocate_tvd_diagnostic_terms
   use registry_mod, only : is_component_enabled
   use prognostics_mod, only : prognostic_field_type, get_field_interpolation_index
+  use gpu_tvdstats_mod, only : tvd_face_stats, NSTAT
+  use q_indices_mod, only : get_indices_descriptor, q_metadata_type
+  use mpi, only : MPI_DOUBLE_PRECISION, MPI_SUM
   implicit none
 
 #ifndef TEST_MODE
@@ -62,6 +71,13 @@ module gpu_tvdadvection_mod
   real(kind=FIELD_PRECISION), dimension(:,:,:), allocatable, save :: iu, iv, iw   ! flow on the advected field's dual grid
   real(kind=TVD_PRECISION), dimension(:), allocatable, save :: wsb, wrb   ! y flux wrap buffers (several y ranks)
   logical, save :: use_ultflx=.false.   ! gpu_tvd_ultflx=.true.: EPCC's column-per-thread ultflx (slower)
+  ! limiter diagnostic: interval in steps (0 = off), output file, per-step statistics (NSTAT, nz, 3 directions, field
+  ! 0 = theta, n = q(n)), the field being advected (-1: a tracer, not sampled) and whether it was sampled this step
+  integer, save :: lim_interval=0, lim_field=0
+  character(len=256), save :: lim_file="tvd_limstats.txt"
+  real(kind=DEFAULT_PRECISION), dimension(:,:,:,:), allocatable, save :: lst
+  logical, dimension(:), allocatable, save :: lim_done
+  logical, save :: lim_sample=.false.
 
   public gpu_tvdadvection_timestep, y_flux_wrap   ! y_flux_wrap public for the standalone halo test
 contains
@@ -100,6 +116,19 @@ contains
            is_component_enabled(current_state%options_database, "profile_diagnostics")) &
            call log_master_log(LOG_WARN, "gpu_dyn tvd_advection: gpu_tvd_flux_diagnostics off, so the GPU path's "// &
            "resolved TVD flux diagnostics (wtheta_ad, wqv_ad, ...) lack the advective part (the CPU path has it)")
+      if (options_has_key(current_state%options_database, "gpu_tvd_limstats_interval")) &
+           lim_interval=options_get_integer(current_state%options_database, "gpu_tvd_limstats_interval")
+      if (options_has_key(current_state%options_database, "gpu_tvd_limstats_file")) &
+           lim_file=options_get_string(current_state%options_database, "gpu_tvd_limstats_file")
+      if (lim_interval > 0) then
+        allocate(lst(NSTAT, nz, 3, 0:current_state%number_q_fields), lim_done(0:current_state%number_q_fields))
+        if (use_ultflx) call log_master_log(LOG_ERROR, "gpu_tvd_limstats_interval needs the default TVD path")
+      end if
+    end if
+    lim_sample=.false.
+    if (lim_interval > 0) lim_sample=mod(current_state%timestep, lim_interval) == 0
+    if (lim_sample) then
+      lst=0.0_DEFAULT_PRECISION; lim_done=.false.
     end if
     call bind_fluxes(nz, ny, nx)
     dt=current_state%dtm*2.0_DEFAULT_PRECISION
@@ -114,6 +143,7 @@ contains
     if (advect_flow) call advect_flow_fields(current_state, keep_flux)
     keep_flux=keep_flux .and. allocated(tvd_dgs_terms%adv_th_dgs)
     if (advect_th .and. current_state%th%active) then
+      lim_field=0
       if (current_state%field_stepping == FORWARD_STEPPING) then
         call advect_scalar(current_state, dt, current_state%th%data, current_state%sth%data)
       else
@@ -124,6 +154,7 @@ contains
     if (advect_q) then
       do n=1, current_state%number_q_fields
         if (.not. current_state%q(n)%active) cycle
+        lim_field=n
         if (current_state%field_stepping == FORWARD_STEPPING) then
           call advect_scalar(current_state, dt, current_state%q(n)%data, current_state%sq(n)%data)
         else
@@ -133,6 +164,7 @@ contains
       end do
     end if
     if (advect_tracer) then
+      lim_field=-1   ! tracers: no limiter statistics
       do n=1, current_state%n_tracers
         if (current_state%field_stepping == FORWARD_STEPPING) then
           call advect_scalar(current_state, dt, current_state%tracer(n)%data, current_state%stracer(n)%data)
@@ -141,6 +173,7 @@ contains
         end if
       end do
     end if
+    if (lim_sample) call write_limstats(current_state, nz)
   end subroutine gpu_tvdadvection_timestep
 
   !> fx, fy, fz from the shared scratch area (gpu_scratch_mod); zeroed only with gpu_tvd_zero_fluxes=.true.
@@ -320,6 +353,61 @@ contains
     end do
   end subroutine keep_vertical_flux
 
+  !> Limiter statistics of this step: sum over ranks, rank 0 appends to lim_file. One line per field, direction and
+  !! level; the header (written when the file is created) gives the columns.
+  subroutine write_limstats(current_state, nz)
+    type(model_state_type), target, intent(inout) :: current_state
+    integer, intent(in) :: nz
+    real(kind=DEFAULT_PRECISION), dimension(:,:,:,:), allocatable :: g
+    integer :: ierr, u, f, d, k, ktop
+    logical :: ex
+    character(len=100) :: name
+    type(q_metadata_type) :: qd
+    character(len=1), parameter :: dirc(3)=(/"x", "y", "z"/)
+    real(kind=DEFAULT_PRECISION) :: h
+
+    allocate(g(NSTAT, nz, 3, 0:ubound(lst, 4)))
+    call mpi_reduce(lst, g, size(lst), MPI_DOUBLE_PRECISION, MPI_SUM, 0, current_state%parallel%monc_communicator, &
+         ierr)
+    if (current_state%parallel%my_rank /= 0) return
+    inquire(file=trim(lim_file), exist=ex)
+    open(newunit=u, file=trim(lim_file), position="append", action="write", status="unknown")
+    if (.not. ex) then
+      write(u, "(a)") "# MONC GPU TVD limiter statistics (gpu_tvdstats.F90), summed over ranks, one line per sample "// &
+           "step, field, face direction and level"
+      write(u, "(a)") "# faces: x west faces, y south faces (levels k=2..nz, height zn(k)); z faces above level k "// &
+           "(k=2..nz-1, height z(k))"
+      write(u, "(a)") "# n_flat: constant stencil (upwind value); n_ext: local extremum (upwind value); n_lim: "// &
+           "high-order value clipped; n_unlim: high-order value used"
+      write(u, "(a)") "# d_*: sum over faces of |F_hi - F_used| (face value, field units); ud_*: the same times "// &
+           "|normal velocity| (field units m/s); F_hi = unlimited high-order face value"
+      write(u, "(a)") "# step time field dir k height n_flat n_ext n_lim n_unlim d_flat d_ext d_lim ud_flat ud_ext ud_lim"
+    end if
+    associate(vc => current_state%global_grid%configuration%vertical)
+      do f=0, ubound(lst, 4)
+        if (.not. lim_done(f)) cycle
+        if (f == 0) then
+          name="th"
+        else
+          qd=get_indices_descriptor(f)
+          name=trim(adjustl(qd%name))
+          if (len_trim(name) == 0) write(name, "(a,i0)") "q", f
+        end if
+        do d=1, 3
+          ktop=nz
+          if (d == 3) ktop=nz-1
+          do k=2, ktop
+            h=vc%zn(k)
+            if (d == 3) h=vc%z(k)
+            write(u, "(i0,1x,f0.3,1x,a,1x,a1,1x,i0,1x,f0.2,4(1x,i0),6(1x,es14.6e3))") current_state%timestep, &
+                 current_state%time, trim(name), dirc(d), k, h, nint(g(1:4,k,d,f), kind=8), g(5:10,k,d,f)
+          end do
+        end do
+      end do
+    end associate
+    close(u)
+  end subroutine write_limstats
+
   subroutine advect_scalar(current_state, dt, zf, sf)
     type(model_state_type), target, intent(inout) :: current_state
     real(kind=DEFAULT_PRECISION), intent(in) :: dt
@@ -330,6 +418,12 @@ contains
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     associate(vc => current_state%global_grid%configuration%vertical, &
          hc => current_state%global_grid%configuration%horizontal)
+      if (lim_sample .and. lim_field >= 0) then
+        call tvd_face_stats(nz, ny, nx, ys, ye, xs, xe, current_state%u%data, current_state%v%data, &
+             current_state%w%data, zf, real(hc%cx, TVD_PRECISION), real(hc%cy, TVD_PRECISION), real(dt, TVD_PRECISION), &
+             rdz_t, rdzn_t, dzn_t, lst(:,:,:,lim_field))
+        lim_done(lim_field)=.true.
+      end if
       call face_fluxes(nz, ny, nx, ys, ye, xs, xe, current_state%u%data, current_state%v%data, current_state%w%data, &
            zf, current_state%local_grid%local_domain_end_index, current_state%local_grid%size, hc%cx, hc%cy, &
            current_state%parallel%my_coords, current_state%parallel%dim_sizes, dt, vc%rdz, vc%rdzn, vc%dzn, rdz_t, &
