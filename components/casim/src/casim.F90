@@ -612,6 +612,12 @@ contains
     if (.not. casim_fix_levels) call log_master_log(LOG_WARN, &
          "casim_fix_passive_levels=.false.: CASIM passive profiles one level low, as upstream MONC")
     casim_gpu_on=casim_in_list(current_state, "gpu_components") .or. casim_in_list(current_state, "twin_components")
+    ! the point kernels exist only on the GPU CASIM path; an ignored casim_point_kernels=.true. would let
+    ! runs pass without running them (restarts that lost gpu_components), so it is an error
+    if (.not. casim_gpu_on .and. options_has_key(current_state%options_database, "casim_point_kernels")) then
+      if (options_get_logical(current_state%options_database, "casim_point_kernels")) call log_master_log(LOG_ERROR, &
+           "casim_point_kernels=.true. needs casim in gpu_components or twin_components (the GPU CASIM path)")
+    end if
     if (.not. casim_gpu_on) return
     ncol=(current_state%local_grid%local_domain_end_index(Y_INDEX)- &
          current_state%local_grid%local_domain_start_index(Y_INDEX)+1)* &
