@@ -27,6 +27,7 @@ module casim_mod
   use mphys_die, only : mphys_report_flagged
   use casim_parent_mod, only : casim_parent, parent_um
   use mphys_tidy, only : MAX_NTOTALA_GPU
+  use casim_warm_pt, only : casim_warm_pt_init, casim_warm_pt_step, casim_warm_pt_counts, CASIM_PT_NCNT   ! point kernels
 
   ! casim modules...
   use variable_precision, ONLY: wp
@@ -185,6 +186,14 @@ module casim_mod
   ! .false. reproduces upstream.
   logical, save :: casim_fix_levels = .true.
   integer, parameter :: CASIM_GPU_CHUNK_DEFAULT=16384
+  ! CASIM GPU path: point kernels (casim_warm_pt) instead of the column kernel (option casim_point_kernels,
+  ! default .false. = the column kernel, unchanged). casim_point_mask_mode: 0 per-point mask, 1 all points.
+  ! casim_point_ws_nan: NaN-fill the workspace before each call. casim_point_count: active points per step (log).
+  logical, save :: casim_pt=.false., pt_ws_nan=.false., pt_count=.false.
+  integer, save :: pt_mask_mode=0
+  real(wp), allocatable :: pk_q(:,:,:), pk_dq(:,:,:), pk_tend(:,:,:), pk_surf(:,:), pk_dg(:,:,:)
+  real(wp), allocatable :: pk_rho(:,:), pk_p(:,:), pk_ex(:,:), pk_dz(:,:)
+  !$acc declare create(pk_q, pk_dq, pk_tend, pk_surf, pk_dg, pk_rho, pk_p, pk_ex, pk_dz)
 
   INTEGER ::   ils,ile, jls,jle, kls,kle, &
      its,ite, jts,jte, kts,kte
@@ -643,6 +652,7 @@ contains
     if (ntotala > MAX_NTOTALA_GPU) call log_master_log(LOG_ERROR, "casim_gpu: ntotala > MAX_NTOTALA_GPU")
     call casim_column_setup()
     call casim_to_device()   ! module variables read by device code
+    call casim_point_setup(current_state)   ! no-op unless casim_point_kernels
     if (gl_dg .and. .not. l_warm) then   ! ice diagnostics: casim_ice_dg_kernel fills all of these
       if (casdiags%l_phomc .and. .not. allocated(casim_monc_dgs%phomc)) call log_master_log(LOG_ERROR, &
            "casim_gpu: casim_monc_dgs%phomc not allocated (the GPU path fills the ice diagnostics)")
@@ -732,6 +742,45 @@ contains
     call log_master_log(LOG_INFO, trim(msg))
   end subroutine casim_gpu_setup
 
+  !> Point kernels: options and refusals; workspaces of the MONC pack/unpack
+  subroutine casim_point_setup(current_state)
+    use mphys_switches, only : l_kfsm, l_cfrac_casim_diag_scheme, l_sed_icecloud_as_1m
+    use casim_stph, only : l_rp2_casim
+    use casim_parent_mod, only : parent_kid
+    type(model_state_type), target, intent(inout) :: current_state
+    integer :: ierr, nzc
+    character(len=200) :: msg
+    if (options_has_key(current_state%options_database, "casim_point_kernels")) &
+         casim_pt=options_get_logical(current_state%options_database, "casim_point_kernels")
+    if (.not. casim_pt) return
+    if (options_has_key(current_state%options_database, "casim_point_mask_mode")) &
+         pt_mask_mode=options_get_integer(current_state%options_database, "casim_point_mask_mode")
+    if (options_has_key(current_state%options_database, "casim_point_ws_nan")) &
+         pt_ws_nan=options_get_logical(current_state%options_database, "casim_point_ws_nan")
+    if (options_has_key(current_state%options_database, "casim_point_count")) &
+         pt_count=options_get_logical(current_state%options_database, "casim_point_count")
+    if (.not. l_warm .or. option /= 22000 .or. aerosol_option /= 0 .or. cs_l_process .or. iopt_act /= 0) &
+         call log_master_log(LOG_ERROR, "casim_point_kernels: option 22000 with aerosol_option=0, iopt_act=0 only")
+    if (l_gamma_online .or. l_subseds_maxv .or. l_kfsm .or. l_rp2_casim .or. l_passive .or. &
+         l_cfrac_casim_diag_scheme .or. l_sed_icecloud_as_1m) call log_master_log(LOG_ERROR, &
+         "casim_point_kernels: l_gamma_online, l_subseds_maxv, l_kfsm, l_rp2_casim, l_passive, the diagnostic cloud scheme "// &
+         "and l_sed_icecloud_as_1m are not supported")
+    ! MONC never sets casim_parent (parent_unset): the reference takes the non-UM, non-KiD branches, as here
+    if (casim_parent == parent_um .or. casim_parent == parent_kid) call log_master_log(LOG_ERROR, &
+         "casim_point_kernels: UM and KiD parents are not supported")
+    if (pt_mask_mode /= 0 .and. pt_mask_mode /= 1) call log_master_log(LOG_ERROR, "casim_point_mask_mode: 0 or 1")
+    call casim_warm_pt_init(ierr, msg)
+    if (ierr /= 0) call log_master_log(LOG_ERROR, trim(msg))
+    nzc=kle-kls+1
+    allocate(pk_q(nzc, nxy_alloc, 6), pk_dq(nzc, nxy_alloc, 6), pk_tend(nzc, nxy_alloc, 6), pk_surf(nxy_alloc, 2), &
+         pk_dg(nzc, nxy_alloc, 8), pk_rho(nzc, 1), pk_p(nzc, 1), pk_ex(nzc, 1), pk_dz(nzc, 1))
+    pk_dg=0.0_wp
+    !$acc update device(pk_dg)
+    write(msg, '(A,I0,A,L1,A,L1)') "casim_point_kernels on: mask_mode=", pt_mask_mode, " ws_nan=", pt_ws_nan, &
+         " count=", pt_count
+    call log_master_log(LOG_WARN, trim(msg))
+  end subroutine casim_point_setup
+
   !> Whole-field CASIM (warm rain): every interior column of the local domain, in chunks of nxy_alloc columns, one
   !! thread per column; the same result as timestep_callback on every column (surface_precip, surface_cloudsed,
   !! surface_rainsed included), and the warm casim_monc diagnostics when casdiags%l_process_rates (columns that need
@@ -758,6 +807,22 @@ contains
     associate(vc => current_state%global_grid%configuration%vertical)
       do c0=1, ncol, nxy_alloc
         nc=min(nxy_alloc, ncol-c0+1)
+        if (casim_pt) then   ! point kernels
+          call casim_point_chunk(nzl, ny, nx, ys, xs, nyi, c0, nc, kls, kle, merge(kls-1, 0, casim_fix_levels), &
+               dtwp, sfc_warm, current_state%timestep, &
+               vc%thref, vc%rprefrcp, vc%prefn, vc%dz, vc%rhon, current_state%zth%data, current_state%sth%data, &
+               current_state%zq(iqv)%data, current_state%zq(iql)%data, current_state%zq(iqr)%data, &
+               current_state%zq(inl)%data, current_state%zq(inr)%data, &
+               current_state%sq(iqv)%data, current_state%sq(iql)%data, current_state%sq(iqr)%data, &
+               current_state%sq(inl)%data, current_state%sq(inr)%data, &
+               surface_precip, surface_cloudsed, surface_rainsed, &
+               gl_dg, casim_monc_dgs%precip, casim_monc_dgs%SurfaceRainR, casim_monc_dgs%SurfaceCloudR, &
+               casim_monc_dgs%praut, casim_monc_dgs%pracw, casim_monc_dgs%prevp, casim_monc_dgs%pcond, &
+               casim_monc_dgs%psedl, casim_monc_dgs%psedr, casim_monc_dgs%dth_cond_evap, &
+               casim_monc_dgs%dqv_cond_evap, casim_monc_dgs%dth_total, casim_monc_dgs%dqv_total, &
+               casim_monc_dgs%dqc, casim_monc_dgs%dqr)
+          cycle
+        end if
         call casim_column_kernel(nzl, ny, nx, ys, xs, nyi, c0, nc, kls, kle, merge(kls-1, 0, casim_fix_levels), dtwp, &
              .not. l_warm, sfc_warm, &
              vc%thref, vc%rprefrcp, vc%prefn, vc%dz, vc%rhon, current_state%zth%data, current_state%sth%data, &
@@ -930,6 +995,114 @@ contains
       end if
     end do
   end subroutine casim_column_kernel
+
+  !> Point kernels: pack MONC fields of columns c0 .. c0+nc-1 into CASIM slots (as casim_column_kernel), the point
+  !! kernels, unpack (tendencies, below-kls doubling, surface rates, warm diagnostics) as casim_column_kernel does
+  subroutine casim_point_chunk(nz, ny, nx, ys, xs, nyi, c0, nc, kls, kle, koff, dt, sfc_warm, tstep, &
+       thref, exner_in, p_in, dz_in, rho_in, zth, sth, zqv, zql, zqr, znl, znr, sqv, sql, sqr, snl, snr, &
+       surf_precip, surf_cloud, surf_rain, dg_on, dg_precip, dg_srain, dg_scloud, dg_praut, dg_pracw, dg_prevp, &
+       dg_pcond, dg_psedl, dg_psedr, dg_dthce, dg_dqvce, dg_dth, dg_dqv, dg_dqc, dg_dqr)
+    integer, intent(in) :: nz, ny, nx, ys, xs, nyi, c0, nc, kls, kle, koff, tstep
+    real(wp), intent(in) :: dt
+    logical, intent(in) :: sfc_warm, dg_on
+    real(kind=DEFAULT_PRECISION), intent(in) :: thref(nz), exner_in(nz), p_in(nz), dz_in(nz), rho_in(nz)
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: zth, zqv, zql, zqr, znl, znr
+    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: sth, sqv, sql, sqr, snl, snr
+    real(wp), intent(inout) :: surf_precip(:,:), surf_cloud(:,:), surf_rain(:,:)
+    real, intent(inout) :: dg_precip(:,:), dg_srain(:,:), dg_scloud(:,:)
+    real, intent(inout), dimension(:,:,:) :: dg_praut, dg_pracw, dg_prevp, dg_pcond, dg_psedl, dg_psedr, &
+         dg_dthce, dg_dqvce, dg_dth, dg_dqv, dg_dqc, dg_dqr
+    integer :: cc, c, i, j, k, kc, nzc, jl, il2, ith, xqv, xql, xqr, xnl, xnr, nact, cnt(CASIM_PT_NCNT), nsub, nsed
+    real(wp) :: stl, sdl
+    character(len=400) :: msg
+    ith=cs_i_th; xqv=cs_i_qv; xql=cs_i_ql; xqr=cs_i_qr; xnl=cs_i_nl; xnr=cs_i_nr
+    nzc=kle-kls+1
+    !$acc parallel loop default(present)
+    do kc=1, nzc   ! passive profiles at CASIM levels (set_passive_column: level kc from index kc+koff)
+      pk_rho(kc,1)=rho_in(kc+koff); pk_p(kc,1)=p_in(kc+koff); pk_ex(kc,1)=exner_in(kc+koff); pk_dz(kc,1)=dz_in(kc+koff)
+    end do
+    !$acc parallel loop collapse(2) default(present)
+    do cc=1, nc
+      do kc=1, nzc
+        c=c0+cc-1
+        j=ys+mod(c-1, nyi); i=xs+(c-1)/nyi
+        k=kc+kls-1
+        pk_q(kc, cc, ith)=zth(k,j,i)+thref(k)
+        pk_dq(kc, cc, ith)=sth(k,j,i)
+        pk_q(kc, cc, xqv)=zqv(k,j,i)
+        pk_dq(kc, cc, xqv)=sqv(k,j,i)
+        pk_q(kc, cc, xql)=zql(k,j,i)
+        pk_dq(kc, cc, xql)=sql(k,j,i)
+        pk_q(kc, cc, xqr)=zqr(k,j,i)
+        pk_dq(kc, cc, xqr)=sqr(k,j,i)
+        pk_q(kc, cc, xnl)=znl(k,j,i)
+        pk_dq(kc, cc, xnl)=snl(k,j,i)
+        pk_q(kc, cc, xnr)=znr(k,j,i)
+        pk_dq(kc, cc, xnr)=snr(k,j,i)
+      end do
+    end do
+    call casim_warm_pt_step(nzc, nc, nxy_alloc, 1, dt, pk_rho, pk_p, pk_ex, pk_dz, pk_q, pk_dq, pk_tend, pk_surf, dg_on, pk_dg, &
+         pt_mask_mode, pt_ws_nan, pt_count, nact)
+    if (pt_count) then
+      call casim_column_steps(dt, nsub, stl, nsed, sdl)
+      write(msg, '(A,I0,A,I0,A,I0,A,I0,A,I0)') "CASIMPT_ACT step ", tstep, " nsubsteps ", nsub, " nsubseds ", nsed, &
+           " active ", nact, " points ", nc*nzc*nsub
+      write(*, '(A)') trim(msg)   ! every rank (log_log INFO is filtered by the default level)
+    end if
+#ifdef CASIM_GPU_COUNT
+    call casim_warm_pt_counts(cnt)
+    write(msg, '(A,I0,20(1X,I0))') "CASIMPT_CNT step ", tstep, cnt
+    write(*, '(A)') trim(msg)
+#endif
+    !$acc parallel loop default(present)
+    do cc=1, nc
+      c=c0+cc-1
+      j=ys+mod(c-1, nyi); i=xs+(c-1)/nyi
+      do kc=1, nzc
+        k=kc+kls-1
+        sth(k,j,i)=sth(k,j,i)+pk_tend(kc, cc, ith)
+        sqv(k,j,i)=sqv(k,j,i)+pk_tend(kc, cc, xqv)
+        sql(k,j,i)=sql(k,j,i)+pk_tend(kc, cc, xql)
+        sqr(k,j,i)=sqr(k,j,i)+pk_tend(kc, cc, xqr)
+        snl(k,j,i)=snl(k,j,i)+pk_tend(kc, cc, xnl)
+        snr(k,j,i)=snr(k,j,i)+pk_tend(kc, cc, xnr)
+      end do
+      do k=1, kls-1   ! below kls the CPU path adds the input source term again
+        sth(k,j,i)=sth(k,j,i)+real(sth(k,j,i), wp)
+        sqv(k,j,i)=sqv(k,j,i)+real(sqv(k,j,i), wp)
+        sql(k,j,i)=sql(k,j,i)+real(sql(k,j,i), wp)
+        sqr(k,j,i)=sqr(k,j,i)+real(sqr(k,j,i), wp)
+        snl(k,j,i)=snl(k,j,i)+real(snl(k,j,i), wp)
+        snr(k,j,i)=snr(k,j,i)+real(snr(k,j,i), wp)
+      end do
+      if (sfc_warm) then
+        surf_precip(j-ys+1, i-xs+1)=real(pk_surf(cc,2))
+        surf_cloud(j-ys+1, i-xs+1)=real(pk_surf(cc,1))
+        surf_rain(j-ys+1, i-xs+1)=real(pk_surf(cc,2))-real(pk_surf(cc,1))
+      end if
+      if (dg_on) then
+        jl=j-ys+1; il2=i-xs+1
+        dg_precip(jl, il2)=real(pk_surf(cc,2))
+        dg_srain(jl, il2)=real(pk_surf(cc,2))
+        dg_scloud(jl, il2)=real(pk_surf(cc,1))
+        do kc=1, nzc
+          k=kc+kls-1
+          dg_praut(k, jl, il2)=pk_dg(kc, cc, 1)
+          dg_pracw(k, jl, il2)=pk_dg(kc, cc, 2)
+          dg_prevp(k, jl, il2)=pk_dg(kc, cc, 3)
+          dg_pcond(k, jl, il2)=pk_dg(kc, cc, 4)
+          dg_psedl(k, jl, il2)=pk_dg(kc, cc, 5)
+          dg_psedr(k, jl, il2)=pk_dg(kc, cc, 6)
+          dg_dthce(k, jl, il2)=pk_dg(kc, cc, 7)
+          dg_dqvce(k, jl, il2)=pk_dg(kc, cc, 8)
+          dg_dth(k, jl, il2)=pk_tend(kc, cc, ith)
+          dg_dqv(k, jl, il2)=pk_tend(kc, cc, xqv)
+          dg_dqc(k, jl, il2)=pk_tend(kc, cc, xql)
+          dg_dqr(k, jl, il2)=pk_tend(kc, cc, xqr)
+        end do
+      end if
+    end do
+  end subroutine casim_point_chunk
 
   !> After casim_column_kernel, for the same chunk: the ice diagnostics of its columns (col_dg slots 9-28, the ice
   !! tendencies, surface snow and graupel) into casim_monc_dgs, as populate_casim_monc_dg does for ice

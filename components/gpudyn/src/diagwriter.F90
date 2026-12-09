@@ -169,8 +169,15 @@ contains
           allocate(v%real_2d_array(1, 1)); v%real_2d_array=0.0_DEFAULT_PRECISION
           if (nrec == 1) call log_master_log(LOG_INFO, "diag_writer: no value for "//trim(fields(i)%name))
         end if
-        s4(1)=sum(v%real_2d_array); s4(2)=maxval(v%real_2d_array); s4(3)=-minval(v%real_2d_array)
-        s4(4)=real(count(v%real_2d_array > 0.0_DEFAULT_PRECISION), DEFAULT_PRECISION)
+        if (async .and. fields(i)%main_thread) then
+          s4(1)=sum(v%real_2d_array); s4(2)=maxval(v%real_2d_array); s4(3)=-minval(v%real_2d_array)
+          s4(4)=real(count(v%real_2d_array > 0.0_DEFAULT_PRECISION), DEFAULT_PRECISION)
+        else
+          ! Not stashed: reduce val itself. Through the pointer v nvfortran sums in a different
+          ! order, and the *_sum series then differ from the synchronous path's at round-off.
+          s4(1)=sum(val%real_2d_array); s4(2)=maxval(val%real_2d_array); s4(3)=-minval(val%real_2d_array)
+          s4(4)=real(count(val%real_2d_array > 0.0_DEFAULT_PRECISION), DEFAULT_PRECISION)
+        end if
         call mpi_reduce(s4(1), g4(1), 1, MPI_DOUBLE_PRECISION, MPI_SUM, root, current_state%parallel%monc_communicator, ierr)
         call mpi_reduce(s4(2), g4(2), 2, MPI_DOUBLE_PRECISION, MPI_MAX, root, current_state%parallel%monc_communicator, ierr)
         call mpi_reduce(s4(4), g4(4), 1, MPI_DOUBLE_PRECISION, MPI_SUM, root, current_state%parallel%monc_communicator, ierr)
