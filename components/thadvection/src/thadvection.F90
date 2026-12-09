@@ -29,6 +29,9 @@ implicit none
   logical :: l_tend_pr_tot_th, l_tend_pr_tot_tabs
 
   public thadvection_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_th, tend_3d_th, l_tend_pr_tot_th, tend_pr_tot_th, l_tend_3d_tabs, tend_3d_tabs, &
+       l_tend_pr_tot_tabs, tend_pr_tot_tabs
   public l_advect_mean_baroclinicity, fcoriol_over_G, rate_change_geostrophic_wind_x, rate_change_geostrophic_wind_y, &
        multiplicative_factor_x, multiplicative_factor_y ! read by gpu_dyn
 contains

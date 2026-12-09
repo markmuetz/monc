@@ -425,7 +425,6 @@ contains
 
   !> halo_swapper (depth 2, corners) for all prognostic fields
   subroutine gpu_haloswapper_timestep(current_state)
-    use logging_mod, only : LOG_ERROR, log_master_log
     type(model_state_type), target, intent(inout) :: current_state
     integer :: n
     call halo_exchange(current_state, current_state%u%data, 2, .true.)
@@ -444,6 +443,9 @@ contains
         call halo_exchange(current_state, current_state%zq(n)%data, 2, .true.)
       end if
     end do
-    if (current_state%n_tracers > 0) call log_master_log(LOG_ERROR, "gpu_dyn halo_swapper: no tracers")
+    do n=1, current_state%n_tracers
+      call halo_exchange(current_state, current_state%tracer(n)%data, 2, .true.)
+      call halo_exchange(current_state, current_state%ztracer(n)%data, 2, .true.)
+    end do
   end subroutine gpu_haloswapper_timestep
 end module gpu_halo_mod

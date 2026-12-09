@@ -5,6 +5,7 @@ module gpu_misc_mod
   use grids_mod, only : X_INDEX, Y_INDEX
   use logging_mod, only : LOG_ERROR, log_master_log
   use gpu_pointwise_mod, only : grid_dims
+  use set_consistent_lowbc_mod, only : lowbc_iqv => iqv
   use gpu_halo_mod, only : exchange_shift
   use mpi, only : MPI_IN_PLACE, MPI_SUM
   use optionsdatabase_mod, only : options_has_key, options_get_logical
@@ -30,7 +31,6 @@ contains
     real(kind=DEFAULT_PRECISION) :: sgn
 
     if (current_state%immersed%ib_enabled) call log_master_log(LOG_ERROR, "gpu_dyn lowbc: no immersed boundaries")
-    if (current_state%n_tracers > 0) call log_master_log(LOG_ERROR, "gpu_dyn lowbc: no tracers")
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     sgn=1.0_DEFAULT_PRECISION
     if (current_state%use_viscosity_and_diffusion .and. current_state%use_surface_boundary_conditions) &
@@ -43,13 +43,17 @@ contains
       call copy_level(nz, ny, nx, ys, ye, xs, xe, sgn, current_state%sth%data)
     end if
     if (current_state%number_q_fields > 0) then
-      if (current_state%use_surface_boundary_conditions .and. &
-           current_state%type_of_surface_boundary_conditions == PRESCRIBED_SURFACE_VALUES) &
-           call log_master_log(LOG_ERROR, "gpu_dyn lowbc: only prescribed surface fluxes with q")
       do n=1, current_state%number_q_fields
         call copy_level(nz, ny, nx, ys, ye, xs, xe, 1.0_DEFAULT_PRECISION, current_state%sq(n)%data)
       end do
+      ! prescribed surface values: vapour source antisymmetric about the surface (set_q_lowbc)
+      if (current_state%use_surface_boundary_conditions .and. &
+           current_state%type_of_surface_boundary_conditions == PRESCRIBED_SURFACE_VALUES) &
+           call copy_level(nz, ny, nx, ys, ye, xs, xe, -1.0_DEFAULT_PRECISION, current_state%sq(lowbc_iqv)%data)
     end if
+    do n=1, current_state%n_tracers
+      call copy_level(nz, ny, nx, ys, ye, xs, xe, 1.0_DEFAULT_PRECISION, current_state%stracer(n)%data)
+    end do
   end subroutine gpu_lowbc_timestep
 
   !> s(1)=sgn*s(2) on interior columns (sgn=+-1, so exact as the original's copy or negation)

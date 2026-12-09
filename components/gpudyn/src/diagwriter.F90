@@ -16,11 +16,18 @@
 !! GPU path: the tendency and budget profiles (tend_*, <var>_viscosity/_diffusion/_advection/_buoyancy/_subsidence)
 !! and the TVD advective fluxes (*_ad_total_local) are filled inside the CPU callbacks of the dynamics components,
 !! which the GPU kernels replace, so on the GPU path they are zero or stale. They are not written when any
-!! component runs on the GPU (gpu_components set), unless diag_writer_all=.true.
+!! component runs on the GPU (gpu_components set), unless diag_writer_all=.true. Exception: with
+!! gpu_tvd_flux_diagnostics=.true. the GPU TVD advection fills tvd_dgs_terms, so the TVD flux fields
+!! (*_ad_total_local) are written (the other budget fields stay out).
+!! diag_async: the diagnostics components run in a thread and their fields are collected when it is joined, at the
+!! next sample. Fields published by other components (forcing profiles, ...) belong to the sample step itself, so
+!! they are read on the main thread at the sample step (stash_main_thread_fields) and written from that copy;
+!! read at the join they would be a sample late.
 !! Options:
 !!   diag_writer_interval=150    sample every this many timesteps
 !!   diag_writer_file="diag/diag"
 !!   diag_writer_all=.false.
+!!   gpu_tvd_flux_diagnostics    (gpudyn's option) .true.: also write *_ad_total_local on the GPU path
 !!   diag_async=.false.          run the diagnostics components in a second thread on a copy (diag_async_mod)
 module diag_writer_mod
   use monc_component_mod, only : component_descriptor_type, component_field_value_type, &
@@ -30,12 +37,12 @@ module diag_writer_mod
   use datadefn_mod, only : DEFAULT_PRECISION, STRING_LENGTH
   use collections_mod, only : list_type, c_size, c_get_string
   use registry_mod, only : get_all_component_published_fields, fill_component_field_value, &
-       get_component_field_information
+       get_component_field_information, get_component_field_owner
   use optionsdatabase_mod, only : options_has_key, options_get_integer, options_get_string, options_get_logical
   use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
   use conversions_mod, only : conv_to_string
   use gpu_dispatch_mod, only : dispatch_active
-  use diag_async_mod, only : diag_async_set_hook, diag_async_finish, diag_async_stats
+  use diag_async_mod, only : diag_async_set_hook, diag_async_finish, diag_async_stats, diag_async_runs
   use netcdf
   use mpi
   implicit none
@@ -47,12 +54,14 @@ module diag_writer_mod
   type diag_field_type
     character(len=STRING_LENGTH) :: name
     integer :: ndim, n, varid(4)
+    logical :: main_thread=.false.   ! diag_async: published by a component that is not in the diagnostics thread
   end type diag_field_type
 
   integer, save :: interval=150, ncid=-1, dim_t, var_time, var_step, var_z, var_zn, nrec=0, nfields=0
   character(len=STRING_LENGTH), save :: base_name="diag/diag"
-  logical, save :: write_all=.false., async=.false.
+  logical, save :: write_all=.false., async=.false., tvd_flux_dg=.false.
   type(diag_field_type), dimension(:), allocatable, save :: fields
+  type(component_field_value_type), dimension(:), allocatable, target, save :: stash   ! diag_async, main_thread fields
 
   public diag_writer_get_descriptor
 contains
@@ -72,6 +81,8 @@ contains
          interval=options_get_integer(current_state%options_database, "diag_writer_interval")
     if (options_has_key(current_state%options_database, "diag_writer_all")) &
          write_all=options_get_logical(current_state%options_database, "diag_writer_all")
+    if (options_has_key(current_state%options_database, "gpu_tvd_flux_diagnostics")) &
+         tvd_flux_dg=options_get_logical(current_state%options_database, "gpu_tvd_flux_diagnostics")
     if (options_has_key(current_state%options_database, "diag_async")) &
          async=options_get_logical(current_state%options_database, "diag_async")
     if (async) call diag_async_set_hook(collect)
@@ -92,15 +103,31 @@ contains
 
   subroutine timestep_callback(current_state)
     type(model_state_type), target, intent(inout) :: current_state
-    if (.not. async) call collect(current_state)   ! async: diag_async_mod calls collect when the thread is joined
+    if (.not. async) then
+      call collect(current_state)
+    else if (current_state%diagnostic_sample_timestep) then
+      call stash_main_thread_fields(current_state)   ! diag_async_mod calls collect when the thread is joined
+    end if
   end subroutine timestep_callback
+
+  !> diag_async, sample step: reads the fields published by main-thread components now, as the synchronous collect
+  !! would; collect writes these values when the thread is joined
+  subroutine stash_main_thread_fields(current_state)
+    type(model_state_type), target, intent(inout) :: current_state
+    integer :: i
+    if (nfields == 0) call define_fields(current_state)
+    do i=1, nfields
+      if (fields(i)%main_thread) call fill_component_field_value(current_state, trim(fields(i)%name), stash(i))
+    end do
+  end subroutine stash_main_thread_fields
 
   !> Reads, reduces and writes the published fields of one sample step
   subroutine collect(current_state)
     type(model_state_type), target, intent(inout) :: current_state
 
     integer :: i, k, ierr, root
-    type(component_field_value_type) :: val
+    type(component_field_value_type), target :: val
+    type(component_field_value_type), pointer :: v
     real(kind=DEFAULT_PRECISION), allocatable :: buf(:), gbuf(:)
     real(kind=DEFAULT_PRECISION) :: s4(4), g4(4), t_end
 
@@ -116,12 +143,17 @@ contains
     do i=1, nfields
       ! In place and with a loop, not by assignment: in GPU builds an assignment between (managed) arrays is a
       ! cudaMemcpy, after which every host read of the copy is a page fault (see fill_component_field_value)
-      call fill_component_field_value(current_state, trim(fields(i)%name), val)
+      if (async .and. fields(i)%main_thread) then
+        v => stash(i)        ! read at the sample step
+      else
+        call fill_component_field_value(current_state, trim(fields(i)%name), val)
+        v => val
+      end if
       if (fields(i)%ndim == 1) then
         allocate(buf(fields(i)%n), gbuf(fields(i)%n))
-        if (allocated(val%real_1d_array)) then
+        if (allocated(v%real_1d_array)) then
           do k=1, fields(i)%n
-            buf(k)=val%real_1d_array(k)
+            buf(k)=v%real_1d_array(k)
           end do
         else
           buf=0.0_DEFAULT_PRECISION   ! published but not computed (missing on every rank, so the sum is 0)
@@ -133,12 +165,12 @@ contains
              call check(nf90_put_var(ncid, fields(i)%varid(1), gbuf, start=(/1, nrec/), count=(/fields(i)%n, 1/)))
         deallocate(buf, gbuf)
       else
-        if (.not. allocated(val%real_2d_array)) then
-          allocate(val%real_2d_array(1, 1)); val%real_2d_array=0.0_DEFAULT_PRECISION
+        if (.not. allocated(v%real_2d_array)) then
+          allocate(v%real_2d_array(1, 1)); v%real_2d_array=0.0_DEFAULT_PRECISION
           if (nrec == 1) call log_master_log(LOG_INFO, "diag_writer: no value for "//trim(fields(i)%name))
         end if
-        s4(1)=sum(val%real_2d_array); s4(2)=maxval(val%real_2d_array); s4(3)=-minval(val%real_2d_array)
-        s4(4)=real(count(val%real_2d_array > 0.0_DEFAULT_PRECISION), DEFAULT_PRECISION)
+        s4(1)=sum(v%real_2d_array); s4(2)=maxval(v%real_2d_array); s4(3)=-minval(v%real_2d_array)
+        s4(4)=real(count(v%real_2d_array > 0.0_DEFAULT_PRECISION), DEFAULT_PRECISION)
         call mpi_reduce(s4(1), g4(1), 1, MPI_DOUBLE_PRECISION, MPI_SUM, root, current_state%parallel%monc_communicator, ierr)
         call mpi_reduce(s4(2), g4(2), 2, MPI_DOUBLE_PRECISION, MPI_MAX, root, current_state%parallel%monc_communicator, ierr)
         call mpi_reduce(s4(4), g4(4), 1, MPI_DOUBLE_PRECISION, MPI_SUM, root, current_state%parallel%monc_communicator, ierr)
@@ -168,7 +200,7 @@ contains
 
     names=get_all_component_published_fields()
     allocate(tmp(c_size(names)))
-    skip_gpu_unfilled=(dispatch_active() .or. async) .and. .not. write_all   ! async: collected a sample late
+    skip_gpu_unfilled=dispatch_active() .and. .not. write_all
     n=0; nskip=0
     do i=1, c_size(names)
       name=c_get_string(names, i)
@@ -189,12 +221,19 @@ contains
       end if
     end do
     allocate(fields(n)); fields=tmp(1:n); nfields=n
+    do i=1, n
+      fields(i)%main_thread=.not. diag_async_runs(trim(get_component_field_owner(trim(fields(i)%name))))
+    end do
+    allocate(stash(n))
     call log_master_log(LOG_INFO, "diag_writer: "//trim(conv_to_string(n))//" published 1D/2D fields; "// &
          trim(conv_to_string(nskip))//" budget/tendency fields not written (GPU path)")
     if (current_state%parallel%my_rank /= 0) return
 
     write(fname, "(a,a,i0,a)") trim(base_name), "_", current_state%timestep, ".nc"
-    call check(nf90_create(trim(fname), ior(NF90_CLOBBER, NF90_NETCDF4), ncid))
+    ! Classic (64-bit offset) format, not netCDF-4: in netCDF-4 (HDF5) each record of a (z, time) profile is a new
+    ! chunk whose index stays in memory, so the process grew with every sample (~78 kB per sample with ~100 profiles,
+    ! 155 MB in 2000 samples; flat in classic format, measured). No netCDF-4 feature is used.
+    call check(nf90_create(trim(fname), ior(NF90_CLOBBER, NF90_64BIT_OFFSET), ncid))
     call check(nf90_def_dim(ncid, "time", NF90_UNLIMITED, dim_t))
     call check(nf90_def_var(ncid, "time", NF90_DOUBLE, (/dim_t/), var_time))
     call check(nf90_put_att(ncid, var_time, "units", "s"))
@@ -248,6 +287,7 @@ contains
     gpu_unfilled=index(name, "tend_") == 1
     do j=1, size(suffixes)
       ls=len_trim(suffixes(j))
+      if (j == 1 .and. tvd_flux_dg) cycle   ! *_ad_total_local: filled by the GPU TVD advection (tvd_dgs_terms)
       if (l > ls) then
         if (name(l-ls+1:l) == trim(suffixes(j))) gpu_unfilled=.true.
       end if

@@ -48,6 +48,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -55,7 +56,7 @@ contains
     real(wp), intent(in) :: dt
     integer, intent(in) :: nz
     real(wp), intent(in) :: cffields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! Local variables
     real(wp) :: gacw, sacw  ! accretion process rates
@@ -126,9 +127,9 @@ contains
              gacw=0.0
              !! should use cf_overlap as in ice accretion
              if (snow_params%i_1m > 0) &
-                  sacw=procs(snow_params%i_1m, i_sacw%id)%column_data(k)/overlap_cfsnow  !insnow process rate
+                  sacw=procs(k, snow_params%i_1m, i_sacw%id)/overlap_cfsnow  !insnow process rate
              if (graupel_params%i_1m > 0) &
-                  gacw=procs(graupel_params%i_1m, i_gacw%id)%column_data(k)/overlap_cfgraupel ! ingraupel process rate
+                  gacw=procs(k, graupel_params%i_1m, i_gacw%id)/overlap_cfgraupel ! ingraupel process rate
              
              if ((sacw*overlap_cfsnow + gacw*overlap_cfgraupel)*dt > thresh_small(snow_params%i_1m)) then
                 iproc=i_ihal
@@ -149,23 +150,23 @@ contains
                 !-------------------
                 ! Sources for ice...
                 !-------------------
-                procs(ice_params%i_1m, iproc%id)%column_data(k)=dmass_g + dmass_s 
-                procs(ice_params%i_2m, iproc%id)%column_data(k)=dnumber_g + dnumber_s
+                procs(k, ice_params%i_1m, iproc%id)=dmass_g + dmass_s 
+                procs(k, ice_params%i_2m, iproc%id)=dnumber_g + dnumber_s
                 
                 !-------------------
                 ! Sinks for snow...
                 !-------------------
                 if (sacw > 0.0) then
-                   procs(snow_params%i_1m, iproc%id)%column_data(k)=-dmass_s
-                   procs(snow_params%i_2m, iproc%id)%column_data(k)=0.0
+                   procs(k, snow_params%i_1m, iproc%id)=-dmass_s
+                   procs(k, snow_params%i_2m, iproc%id)=0.0
                 end if
                 
                 !---------------------
                 ! Sinks for graupel...
                 !---------------------
                 if (gacw > 0.0) then
-                   procs(graupel_params%i_1m, iproc%id)%column_data(k)=-dmass_g
-                   procs(graupel_params%i_2m, iproc%id)%column_data(k)=0.0
+                   procs(k, graupel_params%i_1m, iproc%id)=-dmass_g
+                   procs(k, graupel_params%i_2m, iproc%id)=0.0
                 end if
                 
              end if
@@ -185,6 +186,7 @@ contains
    USE yomhook, ONLY: lhook, dr_hook
    USE parkind1, ONLY: jprb, jpim
 
+   !$acc routine seq
    implicit none
 
    ! Subroutine arguments
@@ -193,7 +195,7 @@ contains
    integer, intent(in) :: nz
    real(wp), intent(in) :: cffields(:,:)
    real(wp), intent(in) :: qfields(:,:)
-   type(process_rate), intent(inout), target :: procs(:,:)
+   real(wp), intent(inout), target :: procs(:,:,:)
 
    ! Local variables
    real(wp) :: homr_mass, homr_number  ! rate of homogeneous freezing of rain (Bigg, 1953)
@@ -249,10 +251,10 @@ contains
             graupel_number=qfields(k,i_ng)
             
             if (graupel_params%i_1m > 0) &
-                 homr_mass=procs(graupel_params%i_1m, i_homr%id)%column_data(k)/cf_graupel ! ingraupel process rate (kg / kg-1)
+                 homr_mass=procs(k, graupel_params%i_1m, i_homr%id)/cf_graupel ! ingraupel process rate (kg / kg-1)
 
             if (graupel_params%i_2m > 0) &
-                 homr_number=procs(graupel_params%i_2m, i_homr%id)%column_data(k)/cf_graupel ! ingraupel process rate (number / kg-1)
+                 homr_number=procs(k, graupel_params%i_2m, i_homr%id)/cf_graupel ! ingraupel process rate (number / kg-1)
 
             if ((homr_mass*cf_graupel)*dt > thresh_small(graupel_params%i_1m)  &
                 .and. (homr_number*cf_graupel)*dt > thresh_small(graupel_params%i_2m)) then 
@@ -272,14 +274,14 @@ contains
                   !-------------------
                   ! Sources for ice...
                   !-------------------
-                  procs(ice_params%i_1m, iproc%id)%column_data(k)=dmass_i
-                  procs(ice_params%i_2m, iproc%id)%column_data(k)=dnumber_i
+                  procs(k, ice_params%i_1m, iproc%id)=dmass_i
+                  procs(k, ice_params%i_2m, iproc%id)=dnumber_i
                   
                   !---------------------
                   ! Sinks for graupel...
                   !---------------------
-                  procs(graupel_params%i_1m, iproc%id)%column_data(k)=dmass_g
-                  procs(graupel_params%i_2m, iproc%id)%column_data(k)=dnumber_g
+                  procs(k, graupel_params%i_1m, iproc%id)=dmass_g
+                  procs(k, graupel_params%i_2m, iproc%id)=dnumber_g
                end if
             end if
          end if
@@ -298,6 +300,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -305,7 +308,7 @@ contains
     real(wp), intent(in) :: dt
     integer, intent(in) :: nz
     real(wp), intent(in) :: cffields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! Local variables
     real(wp) :: gaci, gacs  ! accretion process rates
@@ -369,9 +372,9 @@ contains
              gaci=0.0
              
              if (snow_params%i_2m > 0) &
-                  gacs=-procs(snow_params%i_2m, i_gacs%id)%column_data(k)/overlap_cfsg  ! insnow process rate
+                  gacs=-procs(k, snow_params%i_2m, i_gacs%id)/overlap_cfsg  ! insnow process rate
              if (graupel_params%i_2m > 0) &
-                  gaci=-procs(ice_params%i_2m, i_gaci%id)%column_data(k)/overlap_cfig   ! inice process rate
+                  gaci=-procs(k, ice_params%i_2m, i_gaci%id)/overlap_cfig   ! inice process rate
              
              if ((gacs*cf_snow)*dt > thresh_small(snow_params%i_2m)) then
                 iproc=i_iics
@@ -380,7 +383,7 @@ contains
                 !-------------------
                 ! Sources for snow...
                 !-------------------
-                procs(snow_params%i_2m, iproc%id)%column_data(k)=dnumber_s                
+                procs(k, snow_params%i_2m, iproc%id)=dnumber_s                
              end if
 
              if ((gaci*cf_ice)*dt > thresh_small(ice_params%i_2m)) then
@@ -390,7 +393,7 @@ contains
                 !-------------------
                 ! Sources for ice...
                 !-------------------
-                procs(ice_params%i_2m, iproc%id)%column_data(k)=dnumber_i
+                procs(k, ice_params%i_2m, iproc%id)=dnumber_i
              endif
 
           end if

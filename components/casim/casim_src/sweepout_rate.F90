@@ -18,6 +18,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='SWEEPOUT'
@@ -124,6 +125,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='BINARY_COLLECTION'

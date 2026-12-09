@@ -23,6 +23,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='VENTILATION_3M'
@@ -74,6 +75,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='VENTILATION_1M_2M'

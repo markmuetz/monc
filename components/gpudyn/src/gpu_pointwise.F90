@@ -7,7 +7,7 @@ module gpu_pointwise_mod
   use grids_mod, only : X_INDEX, Y_INDEX, Z_INDEX
   use datadefn_mod, only : DEFAULT_PRECISION, FIELD_PRECISION
   use logging_mod, only : LOG_ERROR, log_master_log
-  use science_constants_mod, only : rlargep
+  use science_constants_mod, only : rlargep, G
   use coriolis_mod, only : fcoriol, geostrophic_wind_x, geostrophic_wind_y
   use stepfields_mod, only : cfl_is_enabled, l_nonconservative_positive_q
   implicit none
@@ -16,9 +16,56 @@ module gpu_pointwise_mod
   private
 #endif
 
+  !> Horizontal sums of the tendency diagnostics (gpu_tendency, gpu_physics). .true. (gpu_exact_means=.true.): one
+  !! thread per level sums the columns in MONC's column order (x outer, y inner), bit-identical to the CPU callbacks
+  !! in nofma builds but serial over the whole horizontal domain (about 0.5 s per profile at 512^2). .false.
+  !! (default): two coalesced stages, partial sums over y for each (level, x), then over x; rounding differs from
+  !! the CPU at round-off level. Set by gpu_dyn's initialisation.
+  logical, save :: exact_column_sums=.false.
+  real(kind=DEFAULT_PRECISION), allocatable, save :: column_part(:,:)   ! the partial sums, (nz, number of x)
+
   public gpu_clearsourceterms_timestep, gpu_buoyancy_timestep, gpu_coriolis_timestep, gpu_damping_timestep, &
-       gpu_pstep_timestep, gpu_stepfields_timestep, grid_dims
+       gpu_pstep_timestep, gpu_stepfields_timestep, grid_dims, exact_column_sums, column_part, &
+       column_part_scratch, sum_column_parts
 contains
+
+  !> Makes column_part (nz, nxl) on the device; kept between calls
+  subroutine column_part_scratch(nz, nxl)
+    integer, intent(in) :: nz, nxl
+    if (allocated(column_part)) then
+      if (size(column_part, 1) /= nz .or. size(column_part, 2) /= nxl) then
+        !$acc exit data delete(column_part)
+        deallocate(column_part)
+      end if
+    end if
+    if (.not. allocated(column_part)) then
+      allocate(column_part(nz, nxl))
+      !$acc enter data create(column_part)
+    end if
+  end subroutine column_part_scratch
+
+  !> Second stage: s = the sum over x of part(k, :); prof(k) = s, or prof(k) - s with subtract=.true.
+  subroutine sum_column_parts(nz, nxl, part, subtract, prof)
+    integer, intent(in) :: nz, nxl
+    real(kind=DEFAULT_PRECISION), intent(in) :: part(nz, nxl)
+    logical, intent(in) :: subtract
+    real(kind=DEFAULT_PRECISION), intent(inout) :: prof(nz)
+    integer :: i, k
+    real(kind=DEFAULT_PRECISION) :: t
+    !$acc parallel loop gang vector default(present) private(t)
+    do k=1, nz
+      t=0.0_DEFAULT_PRECISION
+      !$acc loop seq
+      do i=1, nxl
+        t=t+part(k,i)
+      end do
+      if (subtract) then
+        prof(k)=prof(k)-t
+      else
+        prof(k)=t
+      end if
+    end do
+  end subroutine sum_column_parts
 
   !> Array sizes and interior index ranges of the local domain
   subroutine grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
@@ -34,7 +81,6 @@ contains
     type(model_state_type), target, intent(inout) :: current_state
     integer :: nz, ny, nx, ys, ye, xs, xe, n
 
-    if (current_state%n_tracers > 0) call log_master_log(LOG_ERROR, "gpu_dyn: tracers not supported")
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     call zero3(nz, ny, nx, current_state%su%data)
     call zero3(nz, ny, nx, current_state%sv%data)
@@ -43,6 +89,10 @@ contains
     do n=1, current_state%number_q_fields
       call zero3(nz, ny, nx, current_state%sq(n)%data)
     end do
+    do n=1, current_state%n_tracers
+      call zero3(nz, ny, nx, current_state%stracer(n)%data)
+    end do
+    if (current_state%n_tracers > 0 .and. current_state%traj_tracer_index > 0) current_state%reinit_tracer=.false.
   end subroutine gpu_clearsourceterms_timestep
 
   subroutine zero3(nz, ny, nx, a)
@@ -72,11 +122,14 @@ contains
       if (.not. current_state%passive_th .and. current_state%th%active) &
            call buoy_th(nz, ny, nx, vc%buoy_co, current_state%th%data, current_state%sw%data)
       if (.not. current_state%passive_q .and. current_state%number_q_fields .gt. 0) then
-        if (.not. current_state%use_anelastic_equations) &
-             call log_master_log(LOG_ERROR, "gpu_dyn: buoyancy needs anelastic")
         do n=1, current_state%number_q_fields
           cqn=current_state%cq(n)
-          call buoy_q(nz, ny, nx, cqn, vc%buoy_co, vc%thref, current_state%q(n)%data, current_state%sw%data)
+          if (current_state%use_anelastic_equations) then
+            call buoy_q(nz, ny, nx, cqn, vc%buoy_co, vc%thref, current_state%q(n)%data, current_state%sw%data)
+          else   ! Boussinesq: buoyancy.F90's G_over_2*cq(n)*(q(k)+q(k+1)); the product of the first two is formed first
+            call buoy_q_boussinesq(nz, ny, nx, (0.5_DEFAULT_PRECISION*G)*cqn, current_state%q(n)%data, &
+                 current_state%sw%data)
+          end if
         end do
       end if
     end associate
@@ -115,6 +168,22 @@ contains
       end do
     end do
   end subroutine buoy_q
+
+  subroutine buoy_q_boussinesq(nz, ny, nx, g_over_2_cqn, q, sw)
+    integer, intent(in) :: nz, ny, nx
+    real(kind=DEFAULT_PRECISION), intent(in) :: g_over_2_cqn
+    real(kind=FIELD_PRECISION), intent(in) :: q(nz, ny, nx)
+    real(kind=FIELD_PRECISION), intent(inout) :: sw(nz, ny, nx)
+    integer :: i, j, k
+    !$acc parallel loop collapse(3) default(present)
+    do i=1, nx
+      do j=1, ny
+        do k=2, nz-1
+          sw(k,j,i)=sw(k,j,i)+g_over_2_cqn*(q(k,j,i)+q(k+1,j,i))
+        end do
+      end do
+    end do
+  end subroutine buoy_q_boussinesq
 
   ! ---------------------------------------------------------------------------------------------- coriolis
   !> Interior columns plus the halo row y=halo (x from xs-1 to xe) and the halo column x=halo (y interior)
@@ -302,7 +371,6 @@ contains
     real(kind=DEFAULT_PRECISION) :: c1, c2, dtm, zumin, zumax, zvmin, zvmax
     logical :: centred, minmax
 
-    if (current_state%n_tracers > 0) call log_master_log(LOG_ERROR, "gpu_dyn: tracers not supported")
     call grid_dims(current_state, nz, ny, nx, ys, ye, xs, xe)
     compare_timestep=current_state%timestep+current_state%reconfig_timestep_offset
     minmax=.false.
@@ -340,6 +408,11 @@ contains
       if (current_state%q(n)%active) call step_kernel(nz, ny, nx, ys, ye, xs, xe, .false., .false., centred, centred, &
            dtm, 0.0_DEFAULT_PRECISION, c1, c2, current_state%q(n)%data, current_state%zq(n)%data, &
            current_state%sq(n)%data, current_state%sq(n)%data)
+    end do
+    do n=1, current_state%n_tracers
+      call step_kernel(nz, ny, nx, ys, ye, xs, xe, .false., .false., centred, centred, dtm, 0.0_DEFAULT_PRECISION, &
+           c1, c2, current_state%tracer(n)%data, current_state%ztracer(n)%data, current_state%stracer(n)%data, &
+           current_state%stracer(n)%data)
     end do
     if (l_nonconservative_positive_q) then
       do n=1, current_state%number_q_fields

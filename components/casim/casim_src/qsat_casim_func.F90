@@ -11,6 +11,7 @@ contains
   ! QS=3.8/(P*EXP(-17.2693882*(T-273.15)/(T-35.86))-6.109)
   function Qsaturation (T, p)
 
+    !$acc routine seq
     implicit none
 
     real(wp), intent(IN) :: T, p
@@ -42,6 +43,7 @@ contains
   ! QS=3.8/(P*EXP(-21.8745584*(T-273.15)/(T-7.66))-6.109)
   function Qisaturation(T, p)
 
+    !$acc routine seq
     implicit none
 
     real(wp), intent(IN) ::  T, p
@@ -74,6 +76,7 @@ contains
   ! QS=3.8/(P*EXP(-17.2693882*(T-273.15)/(T-35.86))-6.109)
   function dqwsatdt (qsat, T)
 
+    !$acc routine seq
     implicit none
 
     real(wp) , intent(IN) ::qsat, T

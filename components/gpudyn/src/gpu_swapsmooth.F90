@@ -21,7 +21,6 @@ contains
     real(kind=DEFAULT_PRECISION) :: tsmth, ugal, vgal
     logical :: mean_profiles_active
 
-    if (current_state%n_tracers > 0) call log_master_log(LOG_ERROR, "gpu swap_smooth: tracers not supported")
     nz=size(current_state%u%data, 1); ny=size(current_state%u%data, 2); nx=size(current_state%u%data, 3)
     ys=current_state%local_grid%local_domain_start_index(Y_INDEX); ye=current_state%local_grid%local_domain_end_index(Y_INDEX)
     xs=current_state%local_grid%local_domain_start_index(X_INDEX); xe=current_state%local_grid%local_domain_end_index(X_INDEX)
@@ -37,6 +36,9 @@ contains
         if (current_state%q(n)%active) &
              call classic_wind(nz, ny, nx, ys, ye, xs, xe, current_state%q(n)%data, current_state%zq(n)%data)
       end do
+      do n=1, current_state%n_tracers
+        call classic_wind(nz, ny, nx, ys, ye, xs, xe, current_state%tracer(n)%data, current_state%ztracer(n)%data)
+      end do
     else
       call robert_wind(nz, ny, nx, ys, ye, xs, xe, tsmth, ugal, current_state%u%data, current_state%zu%data, &
            current_state%savu%data)
@@ -49,6 +51,10 @@ contains
       do n=1, current_state%number_q_fields
         if (current_state%q(n)%active) &
              call robert_scalar(nz, ny, nx, ys, ye, xs, xe, tsmth, current_state%q(n)%data, current_state%zq(n)%data)
+      end do
+      do n=1, current_state%n_tracers
+        call robert_scalar(nz, ny, nx, ys, ye, xs, xe, tsmth, current_state%tracer(n)%data, &
+             current_state%ztracer(n)%data)
       end do
     end if
 

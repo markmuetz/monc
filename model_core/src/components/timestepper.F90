@@ -8,7 +8,7 @@ module timestepper_mod
        execute_timestep_callbacks, GROUP_TYPE_INTERCHANGE, get_group_timestep_callbacks
   use gpu_dispatch_mod, only : kernel_entry_type, init_dispatch, dispatch_active, dispatch_mode, get_whole_kernel, &
        is_sample_only, DISPATCH_CPU, DISPATCH_GPU, DISPATCH_TWIN
-  use diag_async_mod, only : diag_async_add, diag_async_launch
+  use diag_async_mod, only : diag_async_add, diag_async_launch, diag_async_runs
   use twin_mod, only : init_twin, twin_begin, twin_after_cpu, twin_after_gpu
   use optionsdatabase_mod, only : options_get_integer, options_has_key, options_get_logical
   use datadefn_mod, only : STRING_LENGTH
@@ -203,7 +203,10 @@ contains
     do m=1, size(entries)
       if (current_state%only_compute_on_sample_timestep .and. is_sample_only(entries(m)%name)) then
         if (.not. current_state%diagnostic_sample_timestep) cycle
-        if (diag_async) then   ! (no update host: under managed memory it migrates the pages to the host)
+        ! (no update host: under managed memory it migrates the pages to the host). Components make_copy
+        ! does not cover (casim_profile_dgs, which reads CASIM's own diagnostic arrays) run in place, on the main
+        ! thread; diag_writer already collects their fields there (diag_async_runs)
+        if (diag_async .and. diag_async_runs(entries(m)%name)) then
           call diag_async_add(current_state, entries(m), group_descriptor%type == GROUP_TYPE_INTERCHANGE)
           cycle
         end if

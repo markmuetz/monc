@@ -31,6 +31,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -40,7 +41,7 @@ contains
     logical, intent(in) :: l_Tcold(:)
     real(wp), intent(in), target :: qfields(:,:)
     real(wp), intent(in) :: cffields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! Local variables
     real(wp) :: cloud_mass, snow_mass, snow_number
@@ -107,9 +108,9 @@ contains
              
              if (snow_params%l_2m) snow_number=qfields(k, snow_params%i_2m) / cf_snow
 
-             snow_n0=dist_n0(k,snow_params%id)
-             snow_mu=dist_mu(k,snow_params%id)
-             snow_lam=dist_lambda(k,snow_params%id)
+             snow_n0=dist_n0(k,snow_params%id, ixy_inner)
+             snow_mu=dist_mu(k,snow_params%id, ixy_inner)
+             snow_lam=dist_lambda(k,snow_params%id, ixy_inner)
              !convert to reisner N0, based on Reisner et al, QJMRS, 1998 
              !( https://doi.org/10.1002/qj.49712454804 )
              snow_n0=snow_n0*(snow_lam**(snow_mu+1.0))/(GammaFunc(1.0+snow_mu))    
@@ -136,16 +137,16 @@ contains
      
              pid=i_sacw%id
              pgsacw=pgsacw*overlap_cf !convert back to grid box mean
-             dmass=procs(snow_params%i_1m, pid)%column_data(k)- pgsacw !grid box mean
+             dmass=procs(k, snow_params%i_1m, pid)- pgsacw !grid box mean
              dnumber=dnumber*overlap_cf !convert back to grid box mean
              
-             procs(snow_params%i_1m,pid)%column_data(k)=dmass           
-             procs(graupel_params%i_1m,pid)%column_data(k)=pgsacw   
+             procs(k, snow_params%i_1m,pid)=dmass           
+             procs(k, graupel_params%i_1m,pid)=pgsacw   
              if (graupel_params%l_2m) then
-                procs(graupel_params%i_2m,pid)%column_data(k)=dnumber
+                procs(k, graupel_params%i_2m,pid)=dnumber
              end if
              if (snow_params%l_2m) then
-                procs(snow_params%i_2m,pid)%column_data(k)=-dnumber
+                procs(k, snow_params%i_2m,pid)=-dnumber
              end if
 
           end if

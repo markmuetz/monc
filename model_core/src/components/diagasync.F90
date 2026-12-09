@@ -1,9 +1,9 @@
 !> Asynchronous host diagnostics for the GPU port (option diag_async=.true.).
 !!
 !! On a diagnostic sample step the diagnostics components (gpu_dispatch_mod's sample_only_components) are not run
-!! in place. Instead, at the first of them, a host copy of the model state is made (only the fields the diagnostics
-!! read are copied: u, v, w, th, q, vis/diff coefficients, plus the grids, profiles and scalars; the other large
-!! fields are moved aside with move_alloc during the copy), and after the group the components' callbacks run on
+!! in place. Instead, at the first of them, a host copy of what the diagnostics read is made (make_copy: the fields
+!! u, v, w, th, q, tracers and the vis/diff coefficients, plus scalars and mean profiles; the grids once, at the
+!! first sample; no intrinsic assignment of the state), and after the group the components' callbacks run on
 !! that copy in a second (POSIX) thread, over the columns as usual, while the main thread carries on with the
 !! timestep loop on the GPU. The previous sample's thread is joined at the next sample step (and at the end of the
 !! run); a hook (set by diag_writer) then collects the published values from the copy, on every rank in the same
@@ -61,6 +61,10 @@ module diag_async_mod
   procedure(collect_hook_iface), pointer, save :: collect_hook => null()
   double precision, save :: copy_secs=0.0d0, wait_secs=0.0d0, assign_secs=0.0d0, memcpy_secs=0.0d0
   integer, save :: ncopies=0
+  logical, save :: copy_set_up=.false.   ! dstate's fixed parts copied (setup_copy, first sample)
+  ! The components that may run on dstate: make_copy copies what these read, and nothing else
+  character(len=*), parameter :: SUPPORTED(3)=[character(len=27) :: "profile_diagnostics", "scalar_diagnostics", &
+       "subgrid_profile_diagnostics"]
 
   ! Per-sample profile of the diagnostics thread, filled by the thread and logged by the main thread at the join:
   ! wall time and the thread's major/minor page faults (getrusage RUSAGE_THREAD) for each queued component, and the
@@ -75,7 +79,7 @@ module diag_async_mod
   ! GPU builds: one staging buffer per copied field (page-locked host memory from cudaMallocHost, or with
   ! diag_async_stage_on_gpu GPU memory from cudaMalloc; kept for the run), the host copy array it is fetched into,
   ! and the non-blocking stream the copies run on
-  integer, parameter :: MAX_FIELDS=16
+  integer, parameter :: MAX_FIELDS=64   ! u v w th vis diff, q, tracer and ztracer
   type staged_field_type
     type(c_ptr) :: device=c_null_ptr, pinned=c_null_ptr, host=c_null_ptr
     integer(c_size_t) :: nbytes=0
@@ -159,8 +163,14 @@ module diag_async_mod
     end function sched_getcpu
   end interface
 
-  public diag_async_add, diag_async_launch, diag_async_finish, diag_async_set_hook, diag_async_stats
+  public diag_async_add, diag_async_launch, diag_async_finish, diag_async_set_hook, diag_async_stats, diag_async_runs
 contains
+
+  !> Whether a component runs in the diagnostics thread (on the copy) under diag_async
+  logical function diag_async_runs(component)
+    character(len=*), intent(in) :: component
+    diag_async_runs=any(SUPPORTED == trim(component))
+  end function diag_async_runs
 
   subroutine diag_async_set_hook(hook)
     procedure(collect_hook_iface) :: hook
@@ -190,6 +200,8 @@ contains
       sample_step=current_state%timestep
       nentries=0
     end if
+    if (.not. any(SUPPORTED == trim(entry%name))) call log_master_log(LOG_ERROR, "diag_async: "//trim(entry%name)// &
+         " reads parts of the state that make_copy does not copy; run it with diag_async=.false. or add them there")
     if (nentries == MAX_ENTRIES) call log_master_log(LOG_ERROR, "diag_async: too many components")
     nentries=nentries+1
     entries(nentries)%name=entry%name
@@ -315,24 +327,35 @@ contains
     end associate
   end subroutine run_columns
 
-  !> dstate = current_state for what the diagnostics read. The large fields they do not read are moved aside
-  !! (move_alloc) during the intrinsic assignment; the ones they read (u v w th q vis diff) are moved aside too and
-  !! copied into dstate's own arrays (kept between samples, resident on the host): on GPU builds staged in GPU
-  !! memory here and fetched by the thread (fetch_staged_fields). That leaves the model's fields on the GPU, where a
-  !! host assignment would migrate their pages to the host and back (0.77 s per copy at 512x512x120).
-  !! The allocatable arrays of derived type with allocatable components (q, the halo swap neighbours with their
-  !! buffers, sampling) are moved aside during the assignment too: in GPU builds (-gpu=mem:managed) nvfortran 25.7
-  !! leaks host memory on every intrinsic assignment that copies such an array (a small Fortran test showed it:
-  !! the size of the copied components, every time), which leaked ~60 MiB per rank per sample in a 6.25 m production
-  !! run (11.5 GB per hour over 4 ranks). The copy keeps its own q array between samples (only the data of the
-  !! fields is filled, as for u, v, w, th) and has no halo swap neighbours or sampling (the diagnostics use neither).
+  !> dstate = what the diagnostics read of cs (the model state, which is not changed).
+  !!
+  !! Not an intrinsic assignment (dstate=cs, as before). With nvfortran that deep-copies every allocatable component
+  !! each sample (grids, halo swap states, lookup tables: data that the diagnostics do not read or that never
+  !! changes), it does not free the components dstate already holds, and in GPU builds it leaves the components of
+  !! the elements of arrays of derived type (q(n)%data, tracer(n)%data) unallocated in the destination. The same
+  !! compiler behaviour broke the twin harness (twin.F90, assign_state). Instead:
+  !!  - once, at the first sample (setup_copy): the parts fixed after initialisation that the diagnostics read
+  !!    (global and local grid, decomposition, options, cq), and the arrays of fields;
+  !!  - every sample: the scalars and mean profiles they read (copy_scalars, copy_profile), and the fields u, v, w,
+  !!    th, q, tracer, ztracer and the viscosity and diffusion coefficients, into dstate's own arrays (kept for the
+  !!    run, resident on the host). GPU builds stage the fields in GPU memory here and the thread fetches them
+  !!    (fetch_staged_fields): the model's fields stay on the GPU, where a host copy would migrate their pages to the
+  !!    host and back (0.77 s per copy at 512x512x120).
+  !! "The diagnostics" are everything that reads dstate: profile_diagnostics, scalar_diagnostics and
+  !! subgrid_profile_diagnostics (with smagorinsky's strain-rate, Richardson-number and dissipation functions) in the
+  !! thread, and the published-field callbacks that diag_writer's collect calls on dstate (these read
+  !! local_grid%size, n_tracers and fixed vertical profiles). diag_async_add stops the run if another component is
+  !! queued. Left unset, because nothing there reads them: the z, s and sav fields, p, dis, dis_th, sth_lw, sth_sw,
+  !! zq, sq, disq, stracer, the halo swap states, immersed, sampling, the velocity lookup tables, the psrce buffers,
+  !! sw/lw_down_surf, abswmax, the tracer boundary-condition arrays, l_forceq, the other mean profiles (olz*bar,
+  !! olqbar, olzqbar) and the forcing profiles. A diagnostic that starts reading another part of the state must be
+  !! added here.
+  !! (This replaces an earlier move_alloc version of make_copy, which kept an intrinsic
+  !! assignment of the state with the arrays of derived type moved aside; its staging into page-locked host
+  !! buffers and its host memset first touch are kept, in copy_field.)
   subroutine make_copy(cs)
     type(model_state_type), target, intent(inout) :: cs
-    type(prognostic_field_type) :: tmp(16), need(6), keep(6)
-    type(prognostic_field_type), dimension(:), allocatable :: tzq, tsq, tdisq, ttr, tztr, tstr, needq, keepq, tq, dq
-    type(neighbour_description_type), dimension(:), allocatable :: tvisn, tdiffn
-    type(sampling_interval_type), dimension(:), allocatable :: tsamp
-    integer :: n, nq
+    integer :: n
     integer(c_int) :: rc
     double precision :: t0
     double precision, external :: mpi_wtime
@@ -341,77 +364,26 @@ contains
     rc=cudaDeviceSynchronize()   ! the fields are final (any asynchronous GPU work on them is done)
     if (.not. c_associated(copy_stream)) rc=cudaStreamCreateWithFlags(copy_stream, CUDA_STREAM_NON_BLOCKING)
 #endif
-    nstaged=0
-    call move_alloc(cs%zu%data, tmp(1)%data); call move_alloc(cs%zv%data, tmp(2)%data)
-    call move_alloc(cs%zw%data, tmp(3)%data); call move_alloc(cs%zth%data, tmp(4)%data)
-    call move_alloc(cs%su%data, tmp(5)%data); call move_alloc(cs%sv%data, tmp(6)%data)
-    call move_alloc(cs%sw%data, tmp(7)%data); call move_alloc(cs%sth%data, tmp(8)%data)
-    call move_alloc(cs%savu%data, tmp(9)%data); call move_alloc(cs%savv%data, tmp(10)%data)
-    call move_alloc(cs%savw%data, tmp(11)%data); call move_alloc(cs%dis%data, tmp(12)%data)
-    call move_alloc(cs%dis_th%data, tmp(13)%data); call move_alloc(cs%p%data, tmp(14)%data)
-    call move_alloc(cs%sth_lw%data, tmp(15)%data); call move_alloc(cs%sth_sw%data, tmp(16)%data)
-    call move_alloc(cs%zq, tzq); call move_alloc(cs%sq, tsq); call move_alloc(cs%disq, tdisq)
-    call move_alloc(cs%tracer, ttr); call move_alloc(cs%ztracer, tztr); call move_alloc(cs%stracer, tstr)
-    call move_alloc(cs%u%data, need(1)%data); call move_alloc(cs%v%data, need(2)%data)
-    call move_alloc(cs%w%data, need(3)%data); call move_alloc(cs%th%data, need(4)%data)
-    call move_alloc(cs%vis_coefficient%data, need(5)%data); call move_alloc(cs%diff_coefficient%data, need(6)%data)
-    nq=0
-    if (allocated(cs%q)) nq=size(cs%q)
-    allocate(needq(nq), keepq(nq))
-    do n=1, nq
-      call move_alloc(cs%q(n)%data, needq(n)%data)
-    end do
-    ! dstate's arrays from the previous sample are kept for reuse
-    call move_alloc(dstate%u%data, keep(1)%data); call move_alloc(dstate%v%data, keep(2)%data)
-    call move_alloc(dstate%w%data, keep(3)%data); call move_alloc(dstate%th%data, keep(4)%data)
-    call move_alloc(dstate%vis_coefficient%data, keep(5)%data); call move_alloc(dstate%diff_coefficient%data, keep(6)%data)
-    if (allocated(dstate%q)) then
-      do n=1, min(nq, size(dstate%q))
-        call move_alloc(dstate%q(n)%data, keepq(n)%data)
-      end do
-    end if
-
-    ! no array of derived type with allocatable components in the assignment (see above)
-    call move_alloc(cs%q, tq); call move_alloc(dstate%q, dq); call move_alloc(cs%sampling, tsamp)
-    call move_alloc(cs%viscosity_halo_swap_state%halo_swap_neighbours, tvisn)
-    call move_alloc(cs%diffusion_halo_swap_state%halo_swap_neighbours, tdiffn)
-
     t0=mpi_wtime()
-    dstate=cs
+    if (.not. copy_set_up) call setup_copy(cs)
+    call copy_scalars(cs, dstate)
+    associate(sv => cs%global_grid%configuration%vertical, dv => dstate%global_grid%configuration%vertical)
+      call copy_profile(sv%olthbar, dv%olthbar)
+      call copy_profile(sv%olubar, dv%olubar)
+      call copy_profile(sv%olvbar, dv%olvbar)
+    end associate
     assign_secs=assign_secs+(mpi_wtime()-t0)
 
-    call move_alloc(tq, cs%q); call move_alloc(tsamp, cs%sampling)
-    call move_alloc(tvisn, cs%viscosity_halo_swap_state%halo_swap_neighbours)
-    call move_alloc(tdiffn, cs%diffusion_halo_swap_state%halo_swap_neighbours)
-    ! the copy's q array (kept between samples): the fields' metadata here, their data by copy_field below
-    if (allocated(dq)) then
-      if (size(dq) /= nq) deallocate(dq)
-    end if
-    if (.not. allocated(dq) .and. nq > 0) allocate(dq(nq))
-    call move_alloc(dq, dstate%q)
-    do n=1, nq
-      dstate%q(n)%active=cs%q(n)%active
-      dstate%q(n)%halo_allocated=cs%q(n)%halo_allocated
-      dstate%q(n)%grid=cs%q(n)%grid
+    nstaged=0
+    call copy_field(cs%u, dstate%u); call copy_field(cs%v, dstate%v); call copy_field(cs%w, dstate%w)
+    call copy_field(cs%th, dstate%th)
+    call copy_field(cs%vis_coefficient, dstate%vis_coefficient)
+    call copy_field(cs%diff_coefficient, dstate%diff_coefficient)
+    do n=1, size(dstate%q)
+      call copy_field(cs%q(n), dstate%q(n))
     end do
-
-    call move_alloc(tmp(1)%data, cs%zu%data); call move_alloc(tmp(2)%data, cs%zv%data)
-    call move_alloc(tmp(3)%data, cs%zw%data); call move_alloc(tmp(4)%data, cs%zth%data)
-    call move_alloc(tmp(5)%data, cs%su%data); call move_alloc(tmp(6)%data, cs%sv%data)
-    call move_alloc(tmp(7)%data, cs%sw%data); call move_alloc(tmp(8)%data, cs%sth%data)
-    call move_alloc(tmp(9)%data, cs%savu%data); call move_alloc(tmp(10)%data, cs%savv%data)
-    call move_alloc(tmp(11)%data, cs%savw%data); call move_alloc(tmp(12)%data, cs%dis%data)
-    call move_alloc(tmp(13)%data, cs%dis_th%data); call move_alloc(tmp(14)%data, cs%p%data)
-    call move_alloc(tmp(15)%data, cs%sth_lw%data); call move_alloc(tmp(16)%data, cs%sth_sw%data)
-    call move_alloc(tzq, cs%zq); call move_alloc(tsq, cs%sq); call move_alloc(tdisq, cs%disq)
-    call move_alloc(ttr, cs%tracer); call move_alloc(tztr, cs%ztracer); call move_alloc(tstr, cs%stracer)
-
-    call copy_field(need(1), keep(1), cs%u, dstate%u); call copy_field(need(2), keep(2), cs%v, dstate%v)
-    call copy_field(need(3), keep(3), cs%w, dstate%w); call copy_field(need(4), keep(4), cs%th, dstate%th)
-    call copy_field(need(5), keep(5), cs%vis_coefficient, dstate%vis_coefficient)
-    call copy_field(need(6), keep(6), cs%diff_coefficient, dstate%diff_coefficient)
-    do n=1, nq
-      call copy_field(needq(n), keepq(n), cs%q(n), dstate%q(n))
+    do n=1, size(dstate%tracer)   ! scalar_diagnostics' surface tracer fluxes
+      call copy_field(cs%tracer(n), dstate%tracer(n)); call copy_field(cs%ztracer(n), dstate%ztracer(n))
     end do
 #ifdef MONC_CUDA_MEMCPY
     rc=cudaStreamSynchronize(copy_stream)   ! copied (or staged) before the main thread's next kernels change the fields
@@ -419,29 +391,97 @@ contains
 #endif
   end subroutine make_copy
 
-  !> Gives the moved-aside field back to the model (src -> mf) and fills the copy (kept host array -> df); on GPU
-  !! builds the field is only staged here (device-to-device, asynchronous on copy_stream)
-  subroutine copy_field(src, kept, mf, df)
-    type(prognostic_field_type), target, intent(inout) :: src, kept, mf, df
+  !> First sample: the parts of dstate that are fixed after initialisation, and its arrays of fields (their data
+  !! arrays are allocated by copy_field). The four assignments below are intrinsic (deep) copies, made once, into
+  !! components that dstate does not hold yet, of types that contain no arrays of derived type, so neither
+  !! nvfortran problem in make_copy's comment applies.
+  subroutine setup_copy(cs)
+    type(model_state_type), intent(in) :: cs
+    integer :: nq, nt, k
+
+    dstate%global_grid=cs%global_grid        ! sizes, spacings, vertical grid and reference profiles
+    dstate%local_grid=cs%local_grid          ! the column loop (run_columns) and array sizes
+    dstate%parallel=cs%parallel              ! rank and communicator, for diag_writer's collect
+    dstate%options_database=cs%options_database   ! a pointer to the same map: shared, read only
+    if (allocated(cs%cq)) then               ! smagorinsky's moist Richardson number
+      allocate(dstate%cq(lbound(cs%cq,1):ubound(cs%cq,1)))
+      do k=lbound(cs%cq,1), ubound(cs%cq,1)
+        dstate%cq(k)=cs%cq(k)
+      end do
+    end if
+    nq=0; nt=0
+    if (allocated(cs%q)) nq=size(cs%q)
+    if (allocated(cs%tracer)) nt=size(cs%tracer)
+    allocate(dstate%q(nq), dstate%tracer(nt), dstate%ztracer(nt))
+    copy_set_up=.true.
+  end subroutine setup_copy
+
+  !> The scalars the diagnostics read that can change during a run (the column position and column flags are set
+  !! per column by run_columns)
+  subroutine copy_scalars(s, d)
+    type(model_state_type), intent(in) :: s
+    type(model_state_type), intent(inout) :: d
+
+    d%time=s%time; d%dtm=s%dtm; d%timestep=s%timestep
+    d%diagnostic_sample_timestep=s%diagnostic_sample_timestep
+    d%ugal=s%ugal; d%vgal=s%vgal
+    d%number_q_fields=s%number_q_fields; d%n_tracers=s%n_tracers
+    d%water_vapour_mixing_ratio_index=s%water_vapour_mixing_ratio_index
+    d%liquid_water_mixing_ratio_index=s%liquid_water_mixing_ratio_index
+    d%rain_water_mixing_ratio_index=s%rain_water_mixing_ratio_index
+    d%ice_water_mixing_ratio_index=s%ice_water_mixing_ratio_index
+    d%snow_water_mixing_ratio_index=s%snow_water_mixing_ratio_index
+    d%graupel_water_mixing_ratio_index=s%graupel_water_mixing_ratio_index
+    d%liquid_water_nc_index=s%liquid_water_nc_index; d%rain_water_nc_index=s%rain_water_nc_index
+    d%ice_water_nc_index=s%ice_water_nc_index; d%snow_water_nc_index=s%snow_water_nc_index
+    d%graupel_water_nc_index=s%graupel_water_nc_index
+    d%passive_q=s%passive_q; d%passive_th=s%passive_th
+    d%use_anelastic_equations=s%use_anelastic_equations
+    d%use_surface_boundary_conditions=s%use_surface_boundary_conditions
+    d%scalar_stepping=s%scalar_stepping
+  end subroutine copy_scalars
+
+  !> dst = src element by element (in GPU builds a whole-array assignment is a cudaMemcpy, see the module comment)
+  subroutine copy_profile(src, dst)
+    real(kind=DEFAULT_PRECISION), dimension(:), allocatable, intent(in) :: src
+    real(kind=DEFAULT_PRECISION), dimension(:), allocatable, intent(inout) :: dst
+    integer :: k
+
+    if (.not. allocated(src)) return
+    if (.not. allocated(dst)) call log_master_log(LOG_ERROR, "diag_async: a mean profile was allocated after the first sample")
+    if (size(dst) /= size(src)) call log_master_log(LOG_ERROR, "diag_async: mean profile size changed")
+    do k=lbound(src,1), ubound(src,1)
+      dst(k)=src(k)
+    end do
+  end subroutine copy_profile
+
+  !> dst (dstate's field) = src (the model's field). dst's array is allocated at the first sample, kept for the run
+  !! and resident on the host. GPU builds only stage the values here (into a page-locked host buffer, or with
+  !! diag_async_stage_on_gpu device-to-device; asynchronous on copy_stream); the thread fetches them into dst's array
+  !! (fetch_staged_fields).
+  subroutine copy_field(src, dst)
+    type(prognostic_field_type), target, intent(in) :: src
+    type(prognostic_field_type), target, intent(inout) :: dst
     integer(c_int) :: rc
-    type(c_ptr) :: dst
+    type(c_ptr) :: pz   ! memset's result (unused)
     double precision :: t0
     double precision, external :: mpi_wtime
+
+    dst%active=src%active; dst%halo_allocated=src%halo_allocated; dst%grid=src%grid
     if (.not. allocated(src%data)) return
-    if (allocated(kept%data)) then
-      if (any(shape(kept%data) /= shape(src%data))) call log_master_log(LOG_ERROR, "diag_async: field shape changed")
-    end if
-    if (.not. allocated(kept%data)) then
-      allocate(kept%data(lbound(src%data,1):ubound(src%data,1), lbound(src%data,2):ubound(src%data,2), &
+    if (allocated(dst%data)) then
+      if (any(shape(dst%data) /= shape(src%data))) call log_master_log(LOG_ERROR, "diag_async: field shape changed")
+    else
+      allocate(dst%data(lbound(src%data,1):ubound(src%data,1), lbound(src%data,2):ubound(src%data,2), &
            lbound(src%data,3):ubound(src%data,3)))
 #ifdef MONC_CUDA_MEMCPY
-      ! first touch on the host with a libc memset: built with -cuda, the assignment kept%data=0 is a managed memset
+      ! first touch on the host with a libc memset: built with -cuda, the assignment dst%data=0 is a managed memset
       ! (pgf90_man_memset4v) that populates the pages in GPU memory, one field of GPU memory per copy array (measured,
       ! +1024 MiB at 512x512x120 with the arrays otherwise touched only by the CPU)
-      dst=memset(c_loc(kept%data), 0_c_int, int(size(kept%data), c_size_t)*int(storage_size(kept%data)/8, c_size_t))
-      call keep_on_host(c_loc(kept%data), int(size(kept%data), c_size_t)*int(storage_size(kept%data)/8, c_size_t))
+      pz=memset(c_loc(dst%data), 0_c_int, int(size(dst%data), c_size_t)*int(storage_size(dst%data)/8, c_size_t))
+      call keep_on_host(c_loc(dst%data), int(size(dst%data), c_size_t)*int(storage_size(dst%data)/8, c_size_t))
 #else
-      kept%data=0.0_DEFAULT_PRECISION    ! first touch on the host
+      dst%data=0.0_DEFAULT_PRECISION    ! first touch on the host
 #endif
     end if
     t0=mpi_wtime()
@@ -450,7 +490,7 @@ contains
     nstaged=nstaged+1
     associate(f => staged(nstaged))
       f%nbytes=int(size(src%data), c_size_t)*int(storage_size(src%data)/8, c_size_t)
-      f%host=c_loc(kept%data)
+      f%host=c_loc(dst%data)
       if (.not. stage_on_gpu) then
         ! into a page-locked staging buffer on the main thread (make_copy waits for it); the thread copies it on
         if (.not. c_associated(f%pinned)) then
@@ -466,11 +506,9 @@ contains
       if (stage_on_gpu) rc=cudaMemcpyAsync(f%device, c_loc(src%data), f%nbytes, CUDA_DEVICE_TO_DEVICE, copy_stream)
     end associate
 #else
-    kept%data=src%data
+    dst%data=src%data
 #endif
     memcpy_secs=memcpy_secs+(mpi_wtime()-t0)
-    call move_alloc(src%data, mf%data)
-    call move_alloc(kept%data, df%data)
   end subroutine copy_field
 
   !> Diagnostics thread, GPU builds: copies the staged fields into the host copy arrays (a host memcpy from the

@@ -10,9 +10,9 @@ module fftsolver_mod
   use halo_communication_mod, only : copy_buffer_to_field, copy_field_to_buffer, perform_local_data_copy_for_field, &
        init_halo_communication, finalise_halo_communication, blocking_halo_swap, get_single_field_per_halo_cell
   use registry_mod, only : is_component_enabled
-  use logging_mod, only : LOG_ERROR, log_master_log
+  use logging_mod, only : LOG_ERROR, LOG_INFO, log_master_log
   use mpi, only : MPI_REQUEST_NULL, MPI_STATUSES_IGNORE
-  use optionsdatabase_mod, only : options_get_integer, options_get_logical, options_get_real
+  use optionsdatabase_mod, only : options_get_integer, options_get_logical, options_get_real, options_has_key
 #ifdef MONC_GPU_FFT
   use fftsolver_gpu_mod, only : fftsolver_gpu_init, fftsolver_gpu_solve, fftsolver_gpu_finalise
   use gpu_device_mod, only : gpu_select_device
@@ -35,6 +35,11 @@ module fftsolver_mod
   real(kind=DEFAULT_PRECISION), dimension(:,:,:), allocatable :: pf
   real(kind=DEFAULT_PRECISION), dimension(:,:), allocatable :: filter_coefs
   integer :: kmax
+
+  ! With -DMONC_GPU_FFT this component's own callback calls the GPU solver too, unless fftsolver_cpu_reference is set:
+  ! then the callback keeps MONC's pencil FFT (FFTW) and tridiagonal solver, so that a twin test of the gpu_dyn
+  ! fftsolver kernel compares the GPU solver with MONC's CPU solver (otherwise it compares the GPU solver with itself).
+  logical :: gpu_solver_in_callback=.false.
 
   public fftsolver_get_descriptor
 contains
@@ -76,7 +81,6 @@ contains
              call log_master_log(LOG_ERROR, "fftsolver: the p filter is not supported by the GPU FFT solver")
       end if
     end if
-    call init_halo_communication(current_state, get_single_field_per_halo_cell, halo_swap_state, 1, .false.)
     ! this rank's GPU must be selected before any device allocation (gpu_dyn is initialised after fftsolver)
     call gpu_select_device(current_state)
     call fftsolver_gpu_init(current_state%global_grid%size(X_INDEX), current_state%global_grid%size(Y_INDEX), &
@@ -86,11 +90,21 @@ contains
          current_state%global_grid%configuration%vertical%czh, current_state%local_grid%start(Y_INDEX), &
          current_state%local_grid%size(Y_INDEX), current_state%local_grid%start(X_INDEX), &
          current_state%local_grid%size(X_INDEX), current_state%parallel%monc_communicator)
-    current_state%psrce_x_hs_send_request=MPI_REQUEST_NULL
-    current_state%psrce_y_hs_send_request=MPI_REQUEST_NULL
-    current_state%psrce_x_hs_recv_request=MPI_REQUEST_NULL
-    current_state%psrce_y_hs_recv_request=MPI_REQUEST_NULL
-    return
+    gpu_solver_in_callback=.true.
+    if (options_has_key(current_state%options_database, "fftsolver_cpu_reference")) &
+         gpu_solver_in_callback=.not. options_get_logical(current_state%options_database, "fftsolver_cpu_reference")
+    if (gpu_solver_in_callback) then
+      call log_master_log(LOG_INFO, "fftsolver: the CPU callback calls the GPU solver (MONC_GPU_FFT); a twin of "// &
+           "fftsolver compares the GPU solver with itself (fftsolver_cpu_reference=.true. compares it with FFTW)")
+      call init_halo_communication(current_state, get_single_field_per_halo_cell, halo_swap_state, 1, .false.)
+      current_state%psrce_x_hs_send_request=MPI_REQUEST_NULL
+      current_state%psrce_y_hs_send_request=MPI_REQUEST_NULL
+      current_state%psrce_x_hs_recv_request=MPI_REQUEST_NULL
+      current_state%psrce_y_hs_recv_request=MPI_REQUEST_NULL
+      return
+    end if
+    call log_master_log(LOG_INFO, "fftsolver: the CPU callback uses MONC's FFTW solver (fftsolver_cpu_reference), "// &
+         "the reference for twin tests of the GPU solver")
 #endif
 
     fourier_space_sizes=initialise_pencil_fft(current_state, my_y_start, my_x_start)
@@ -170,14 +184,16 @@ contains
          current_state%local_grid%halo_size(X_INDEX))
 
 #ifdef MONC_GPU_FFT
-    ! p%data: copied in/out unless already present on the device (then the device copy is used as is)
-    !$acc data copy(current_state%p%data)
-    call fftsolver_gpu_solve(current_state%p%data, current_state%local_grid%halo_size(Y_INDEX), &
-         current_state%local_grid%halo_size(X_INDEX))
-    !$acc end data
-    call blocking_halo_swap(current_state, halo_swap_state, copy_p_to_halo_buffer, &
-         perform_local_data_copy_for_p, copy_halo_buffer_to_p)
-    return
+    if (gpu_solver_in_callback) then
+      ! p%data: copied in/out unless already present on the device (then the device copy is used as is)
+      !$acc data copy(current_state%p%data)
+      call fftsolver_gpu_solve(current_state%p%data, current_state%local_grid%halo_size(Y_INDEX), &
+           current_state%local_grid%halo_size(X_INDEX))
+      !$acc end data
+      call blocking_halo_swap(current_state, halo_swap_state, copy_p_to_halo_buffer, &
+           perform_local_data_copy_for_p, copy_halo_buffer_to_p)
+      return
+    end if
 #endif
 
 #ifdef FFT_TEST_MODE
@@ -244,7 +260,7 @@ contains
 
 #ifdef MONC_GPU_FFT
     call fftsolver_gpu_finalise()
-    return
+    if (gpu_solver_in_callback) return
 #endif
     call finalise_pencil_fft(current_state%parallel%monc_communicator)
     deallocate(pt)

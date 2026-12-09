@@ -58,6 +58,7 @@ module registry_mod
                     group_descriptors,&        !< Group descriptors for each group, name->descriptor     
                     component_groups, init_orderings, finalisation_orderings
   type(hashmap_type), save :: field_procedure_retrievals, field_procedure_sizings
+  type(hashmap_type), save :: field_owners   !< published field name -> name of the component that publishes it
 
   type(map_type), dimension(:), allocatable :: timestep_callbacks !< Callback hooks for the timestep stage
 
@@ -66,7 +67,7 @@ module registry_mod
        execute_initialisation_callbacks, execute_timestep_callbacks, &
        execute_finalisation_callbacks, get_component_info, get_all_registered_components, free_registry, init_registry, &
        order_all_callbacks, display_callbacks_in_order_at_each_stage, get_ordered_groups, &
-       is_component_enabled, get_all_component_published_fields, get_component_field_value, get_component_field_information, &
+       is_component_enabled, get_all_component_published_fields, get_component_field_owner, get_component_field_value, get_component_field_information, &
        is_component_field_available, fill_component_field_value
 contains
 
@@ -202,6 +203,14 @@ contains
     end if
   end function get_component_field_information  
 
+  !> The name of the component that publishes a field (blank if none does)
+  function get_component_field_owner(name)
+    character(len=*), intent(in) :: name
+    character(len=STRING_LENGTH) :: get_component_field_owner
+    get_component_field_owner=""
+    if (c_contains(field_owners, name)) get_component_field_owner=c_get_string(field_owners, name)
+  end function get_component_field_owner
+
   !> Retrieves all of the published field information
   !! @returns The list of published fields
   function get_all_component_published_fields()
@@ -236,6 +245,7 @@ contains
         wrapper_info%ptr => descriptor%field_information_retrieval
         genericwrapper=>wrapper_info
         call c_put_generic(field_procedure_sizings, descriptor%published_fields(i), genericwrapper, .false.)
+        call c_put_string(field_owners, descriptor%published_fields(i), descriptor%name)
       end do
 
       else if (associated(descriptor%published_fields) .or. associated(descriptor%field_value_retrieval) .or. &

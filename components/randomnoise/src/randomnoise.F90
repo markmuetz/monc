@@ -9,7 +9,7 @@ module randomnoise_mod
        options_compare_profile_arrays
   use interpolation_mod, only: piecewise_linear_1d
   use q_indices_mod, only: get_q_index, standard_q_names
-  use logging_mod, only: LOG_ERROR, log_master_log
+  use logging_mod, only: LOG_ERROR, LOG_INFO, log_master_log
   use conversions_mod, only : conv_to_string
 
   implicit none
@@ -68,7 +68,10 @@ contains
     real(kind=DEFAULT_PRECISION), allocatable :: f_rand_pl_q_tmp(:) !temporary 1D storage of random noise for q field
     real(kind=DEFAULT_PRECISION), allocatable :: zgrid(:)  ! z grid to use in interpolation
 
-    if (current_state%continuation_run) return
+    if (current_state%continuation_run) then   ! GPU port: l_rand_on_restart adds the noise on a restart too
+      if (.not. options_get_logical(current_state%options_database, "l_rand_on_restart")) return
+      call log_master_log(LOG_INFO, "randomnoise: adding noise on a restart (l_rand_on_restart)")
+    end if
 
     allocate(zgrid(current_state%local_grid%local_domain_end_index(Z_INDEX)))
 

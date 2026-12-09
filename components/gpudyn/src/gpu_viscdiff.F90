@@ -105,7 +105,6 @@ contains
     integer :: nz, ny, nx, ys, ye, xs, xe, n
 
     if (.not. current_state%use_viscosity_and_diffusion) return
-    if (current_state%n_radioactive_tracers > 0) call log_master_log(LOG_ERROR, "gpu_dyn diffusion: no tracers")
     if (current_state%diffusion_halo_swap_state%swap_in_progress) then
       if (single_rank(current_state)) then
         call halo_exchange(current_state, current_state%diff_coefficient%data, 2, .true.)
@@ -125,6 +124,12 @@ contains
         call diffusion_kernel(nz, ny, nx, ys, ye, xs, xe, current_state%zq(n)%data, &
              current_state%diff_coefficient%data, vc%cza, vc%czb, vc%dthref, hc%cx2, hc%cy2, .false., &
              current_state%sq(n)%data)
+      end do
+      do n=current_state%radioactive_tracer_index, &
+           current_state%radioactive_tracer_index+current_state%n_radioactive_tracers-1
+        call diffusion_kernel(nz, ny, nx, ys, ye, xs, xe, current_state%ztracer(n)%data, &
+             current_state%diff_coefficient%data, vc%cza, vc%czb, vc%dthref, hc%cx2, hc%cy2, .false., &
+             current_state%stracer(n)%data)
       end do
     end associate
   end subroutine gpu_diffusion_timestep

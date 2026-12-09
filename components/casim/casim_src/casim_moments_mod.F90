@@ -34,6 +34,7 @@ USE parkind1,         ONLY: jprb, jpim
 
 USE vectlib_mod,      ONLY: powr_v, oneover_v, exp_v
 
+!$acc routine seq
 IMPLICIT NONE
 
 #if DEF_MODEL==MODEL_MONC

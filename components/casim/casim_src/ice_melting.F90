@@ -29,6 +29,7 @@ contains
 
     USE mphys_switches,       ONLY: i_cfs, i_cfg
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -37,7 +38,7 @@ contains
     integer, intent(in) :: nz
     type(hydro_params), intent(in) :: params
     real(wp), intent(in), target :: qfields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
     real(wp), intent(in) :: cffields(:,:)
 
 
@@ -45,7 +46,7 @@ contains
     type(aerosol_active), intent(in) :: aeroice(:), dustact(:)
 
     ! optional aerosol fields to be processed
-    type(process_rate), intent(inout), target :: aerosol_procs(:,:)
+    real(wp), intent(inout), target :: aerosol_procs(:,:,:)
 
     logical, intent(in) :: l_sigevap(:) ! logical to determine significant evaporation
 
@@ -94,14 +95,14 @@ contains
                 
                 if (params%l_2m)then
                    dnumber=num/dt
-                   procs(ice_params%i_2m, iproc%id)%column_data(k)=-dnumber
+                   procs(k, ice_params%i_2m, iproc%id)=-dnumber
                    if (rain_params%l_2m) then
-                      procs(rain_params%i_2m, iproc%id)%column_data(k)=dnumber
+                      procs(k, rain_params%i_2m, iproc%id)=dnumber
                    end if
                 end if
                 
-                procs(ice_params%i_1m, iproc%id)%column_data(k)=-dmass
-                procs(rain_params%i_1m, iproc%id)%column_data(k)=dmass
+                procs(k, ice_params%i_1m, iproc%id)=-dmass
+                procs(k, rain_params%i_1m, iproc%id)=dmass
                 
                 ! 3-moment code retained for future implementation
                 ! if (rain_params%l_3m) then
@@ -136,10 +137,10 @@ contains
                    cf=cffields(k,i_cfg)
                 end if
                 acc_correction=0.0
-                if (i_acw%on)acc_correction=procs(params%i_1m, i_acw%id)%column_data(k)
-                if (i_acr%on)acc_correction=acc_correction + procs(params%i_1m, i_acr%id)%column_data(k)
+                if (i_acw%on)acc_correction=procs(k, params%i_1m, i_acw%id)
+                if (i_acr%on)acc_correction=acc_correction + procs(k, params%i_1m, i_acr%id)
                 if (params%id==graupel_params%id .and. i_gshd%on) then
-                   acc_correction=acc_correction + procs(params%i_1m, i_gshd%id)%column_data(k)
+                   acc_correction=acc_correction + procs(k, params%i_1m, i_gshd%id)
                 end if
                 
                 qv=qfields(k, i_qv)
@@ -149,9 +150,9 @@ contains
                 ! 3-moment code retained for future implementation
                 ! if (params%l_3m) m3=qfields(k, params%i_3m)
                 
-                n0=dist_n0(k,params%id)
-                mu=dist_mu(k,params%id)
-                lam=dist_lambda(k,params%id)
+                n0=dist_n0(k,params%id, ixy_inner)
+                mu=dist_mu(k,params%id, ixy_inner)
+                lam=dist_lambda(k,params%id, ixy_inner)
                 
                 if (l_gamma_online) then 
                    call ventilation_3M(ixy_inner, k, V_x, n0, lam, mu, params)
@@ -178,13 +179,13 @@ contains
                 !--------------------------------------------------
                 !< RAIN BREAKUP TO BE ADDED
                 
-                procs(params%i_1m, iproc%id)%column_data(k)=-dmass
-                procs(rain_params%i_1m, iproc%id)%column_data(k)=dmass
+                procs(k, params%i_1m, iproc%id)=-dmass
+                procs(k, rain_params%i_1m, iproc%id)=dmass
                 
                 if (params%l_2m) then
                    dnumber=dmass*num/mass
-                   procs(params%i_2m, iproc%id)%column_data(k)=-dnumber
-                   procs(rain_params%i_2m, iproc%id)%column_data(k)=dnumber
+                   procs(k, params%i_2m, iproc%id)=-dnumber
+                   procs(k, rain_params%i_2m, iproc%id)=dnumber
                 end if
                 ! 3-moment code retained for future implementation
                 ! if (params%l_3m) then
@@ -239,10 +240,10 @@ contains
                    dmad=min(dmad, dustact(k)%mact3/dt)
                 end if
                 
-                aerosol_procs(i_am8, iaproc%id)%column_data(k)=-dmac
-                aerosol_procs(i_am4, iaproc%id)%column_data(k)=dmac
-                aerosol_procs(i_am9, iaproc%id)%column_data(k)=dmad
-                aerosol_procs(i_am7, iaproc%id)%column_data(k)=-dmad
+                aerosol_procs(k, i_am8, iaproc%id)=-dmac
+                aerosol_procs(k, i_am4, iaproc%id)=dmac
+                aerosol_procs(k, i_am9, iaproc%id)=dmad
+                aerosol_procs(k, i_am7, iaproc%id)=-dmad
              end if
           end if
        end if

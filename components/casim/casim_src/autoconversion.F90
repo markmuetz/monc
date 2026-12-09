@@ -27,14 +27,15 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
     integer, intent(in) :: ixy_inner
     real(wp), intent(in) :: dt
     real(wp), intent(in) :: qfields(:,:), aerofields(:,:),    cffields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
-    type(process_rate), intent(inout), target :: aerosol_procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
+    real(wp), intent(inout), target :: aerosol_procs(:,:,:)
 
     ! Local variables
     real(wp) :: dmass, dnumber1, dnumber2, damass
@@ -133,14 +134,14 @@ contains
       dnumber2=dnumber2*cf_liquid
       cloud_mass=cloud_mass*cf_liquid !for aerosol processing below
 
-          procs(i_ql, i_praut%id)%column_data(k)=-dmass
-          procs(i_qr, i_praut%id)%column_data(k)=dmass
+          procs(k, i_ql, i_praut%id)=-dmass
+          procs(k, i_qr, i_praut%id)=dmass
 
           if (cloud_params%l_2m) then
-             procs(i_nl, i_praut%id)%column_data(k)=-dnumber1
+             procs(k, i_nl, i_praut%id)=-dnumber1
           end if
           if (rain_params%l_2m) then
-             procs(i_nr, i_praut%id)%column_data(k)=dnumber2
+             procs(k, i_nr, i_praut%id)=dnumber2
           end if
           ! if (rain_params%l_3m) then
           !    procs(i_m3r, i_praut%id)%column_data(k)=dm3
@@ -150,8 +151,8 @@ contains
              if (l_aaut .and. l_process) then
                 ! Standard Single soluble mode, 2 activated species
                 damass=dmass/cloud_mass*aerofields(k,i_am4)
-                aerosol_procs(i_am4, i_aaut%id)%column_data(k)=-damass
-                aerosol_procs(i_am5, i_aaut%id)%column_data(k)=damass
+                aerosol_procs(k, i_am4, i_aaut%id)=-damass
+                aerosol_procs(k, i_am5, i_aaut%id)=damass
              end if
           end if
        end if

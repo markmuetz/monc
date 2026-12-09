@@ -28,6 +28,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     integer, intent(in) :: ixy_inner
@@ -36,10 +37,10 @@ contains
     logical, intent(in) :: l_Tcold(:)
     real(wp), intent(in), target :: qfields(:,:)
     type(aerosol_active), intent(in) :: aeroact(:), dustliq(:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! optional aerosol fields to be processed
-    type(process_rate), intent(inout), target :: aerosol_procs(:,:)
+    real(wp), intent(inout), target :: aerosol_procs(:,:,:)
 
     logical, intent(in) :: l_sigevap(:) ! logical to determine significant evaporation
 
@@ -85,9 +86,9 @@ contains
           l_freezeall=.false.
           if (l_condition) then
              
-             n0 = dist_n0(k,rain_params%id)
-             mu = dist_mu(k,rain_params%id)
-             lam = dist_lambda(k,rain_params%id)
+             n0 = dist_n0(k,rain_params%id, ixy_inner)
+             mu = dist_mu(k,rain_params%id, ixy_inner)
+             lam = dist_lambda(k,rain_params%id, ixy_inner)
              
              if (l_ziegler) then
                 dnumber = B_bigg*(exp(-A_bigg*Tc)-1.0)*rho(k,ixy_inner)*qr/rain_params%density
@@ -113,14 +114,14 @@ contains
                 l_freezeall=.true.
              end if
 
-             procs(i_qr, i_homr%id)%column_data(k) = -dmass
-             procs(i_qg, i_homr%id)%column_data(k) = dmass
+             procs(k, i_qr, i_homr%id) = -dmass
+             procs(k, i_qg, i_homr%id) = dmass
              
              if (rain_params%l_2m) then
-                procs(i_nr, i_homr%id)%column_data(k) = -dnumber
+                procs(k, i_nr, i_homr%id) = -dnumber
              end if
              if (graupel_params%l_2m) then
-                procs(i_ng, i_homr%id)%column_data(k) = dnumber
+                procs(k, i_ng, i_homr%id) = dnumber
              end if
              ! 3-moment code is commented for future implementation
              ! if (rain_params%l_3m) then
@@ -160,15 +161,15 @@ contains
                 dmac = dnumber*aeroact(k)%mact2_mean*aeroact(k)%nratio2
                 dmac=min(dmac,aeroact(k)%mact2/dt)
 
-                aerosol_procs(i_am8, i_dhomr%id)%column_data(k) = dmac
-                aerosol_procs(i_am4, i_dhomr%id)%column_data(k) = -dmac
+                aerosol_procs(k, i_am8, i_dhomr%id) = dmac
+                aerosol_procs(k, i_am4, i_dhomr%id) = -dmac
                 
                 ! Dust already in the liquid phase
                 dmadl = dnumber*dustliq(k)%mact2_mean*dustliq(k)%nratio2
                 dmadl=min(dmadl,dustliq(k)%mact2/dt)
                 if (dmadl /=0.0) then
-                   aerosol_procs(i_am9, i_dhomr%id)%column_data(k) = -dmadl
-                   aerosol_procs(i_am7, i_dhomr%id)%column_data(k) = dmadl
+                   aerosol_procs(k, i_am9, i_dhomr%id) = -dmadl
+                   aerosol_procs(k, i_am7, i_dhomr%id) = dmadl
                 end if
              end if
           end if
@@ -186,6 +187,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     integer, intent(in) :: ixy_inner
@@ -196,8 +198,8 @@ contains
     ! aerosol fields
     type(aerosol_active), intent(in) :: aeroact(:), dustliq(:)
 
-    type(process_rate), intent(inout), target :: procs(:,:)
-    type(process_rate), intent(inout), target :: aerosol_procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
+    real(wp), intent(inout), target :: aerosol_procs(:,:,:)
 
     real(wp) :: dmass, dnumber, dmac, dmadl
 !    real(wp) :: m1, m2, m3
@@ -281,13 +283,13 @@ contains
              endif
 
 
-             procs(i_ql, i_homc%id)%column_data(k)=-dmass  
-             procs(i_qi, i_homc%id)%column_data(k)=dmass   
+             procs(k, i_ql, i_homc%id)=-dmass  
+             procs(k, i_qi, i_homc%id)=dmass   
              
              if (cloud_params%l_2m) then
-                procs(i_nl, i_homc%id)%column_data(k)=-dnumber   
+                procs(k, i_nl, i_homc%id)=-dnumber   
                 if (ice_params%l_2m) then
-                   procs(i_ni, i_homc%id)%column_data(k)=dnumberi   
+                   procs(k, i_ni, i_homc%id)=dnumberi   
                    ! if l_use_critical_w or l_limit_ni is true then 
                    ! dnumber not necessarily equal to dnumberi 
                 end if
@@ -300,15 +302,15 @@ contains
                 dmac=dnumber*aeroact(k)%mact1_mean*aeroact(k)%nratio1
                 dmac=min(dmac,aeroact(k)%mact1/dt)
                 
-                aerosol_procs(i_am8, i_dhomc%id)%column_data(k)=dmac
-                aerosol_procs(i_am4, i_dhomc%id)%column_data(k)=-dmac
+                aerosol_procs(k, i_am8, i_dhomc%id)=dmac
+                aerosol_procs(k, i_am4, i_dhomc%id)=-dmac
                 
                 ! Dust already in the liquid phase
                 dmadl=dnumber*dustliq(k)%mact1_mean*dustliq(k)%nratio1
                 dmadl=min(dmadl,dustliq(k)%mact1/dt)
                 if (dmadl /=0.0) then
-                   aerosol_procs(i_am9, i_dhomc%id)%column_data(k)=-dmadl
-                   aerosol_procs(i_am7, i_dhomc%id)%column_data(k)=dmadl
+                   aerosol_procs(k, i_am9, i_dhomc%id)=-dmadl
+                   aerosol_procs(k, i_am7, i_dhomc%id)=dmadl
                 end if
              end if
           end if

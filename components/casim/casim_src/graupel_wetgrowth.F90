@@ -30,6 +30,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -38,7 +39,7 @@ contains
     logical, intent(in) :: l_Tcold(:)
     real(wp), intent(in), target :: qfields(:,:)
     real(wp), intent(in) :: cffields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     logical, intent(in) :: l_sigevap(:) ! logical to determine significant evaporation
 
@@ -87,14 +88,14 @@ contains
           mass=qfields(k, graupel_params%i_1m) / cf_graupel
 
           if (mass > thresh_small(graupel_params%i_1m)) then
-             pgacw=procs(graupel_params%i_1m, i_gacw%id)%column_data(k)/cf_graupel !convert to ingraupel rates
-             pgacr=procs(graupel_params%i_1m, i_gacr%id)%column_data(k)/cf_graupel !convert to ingraupel rates
-             pgaci=procs(graupel_params%i_1m, i_gaci%id)%column_data(k)/cf_graupel !convert to ingraupel rates
+             pgacw=procs(k, graupel_params%i_1m, i_gacw%id)/cf_graupel !convert to ingraupel rates
+             pgacr=procs(k, graupel_params%i_1m, i_gacr%id)/cf_graupel !convert to ingraupel rates
+             pgaci=procs(k, graupel_params%i_1m, i_gaci%id)/cf_graupel !convert to ingraupel rates
              
              if (l_kfsm) then
                 pgacs = 0.0 !<KF. Single ice prognostics. No process gacs. Set to zero.>
              else
-                pgacs=procs(graupel_params%i_1m, i_gacs%id)%column_data(k) /cf_graupel !convert to ingraupel rates
+                pgacs=procs(k, graupel_params%i_1m, i_gacs%id) /cf_graupel !convert to ingraupel rates
              end if ! l_kfsm
              
              ! Factors for converting wet collection efficiencies to dry ones
@@ -116,9 +117,9 @@ contains
                 qv=qfields(k, i_qv)
                 mass=qfields(k, graupel_params%i_1m) / cf_graupel
                 
-                n0=dist_n0(k,graupel_params%id)
-                mu=dist_mu(k,graupel_params%id)
-                lam=dist_lambda(k,graupel_params%id)
+                n0=dist_n0(k,graupel_params%id, ixy_inner)
+                mu=dist_mu(k,graupel_params%id, ixy_inner)
+                lam=dist_lambda(k,graupel_params%id, ixy_inner)
                 
                 if (l_gamma_online) then 
                    call ventilation_3M(ixy_inner, k, V_x, n0, lam, mu, graupel_params)
@@ -136,36 +137,36 @@ contains
                       if ( .not. l_kfsm ) then
                          ! KF. Single ice prognostics. No process gacs
                          dmass=pgacs_dry * cf_graupel !convert back to gridbox mean
-                         procs(graupel_params%i_1m, i_gacs%id)%column_data(k)=dmass
-                         procs(snow_params%i_1m, i_gacs%id)%column_data(k)=-dmass
+                         procs(k, graupel_params%i_1m, i_gacs%id)=dmass
+                         procs(k, snow_params%i_1m, i_gacs%id)=-dmass
                          if (snow_params%l_2m) then
-                            dnumber=procs(snow_params%i_2m, i_gacs%id)%column_data(k)*sdryfac
-                            procs(snow_params%i_2m, i_gacs%id)%column_data(k)=dnumber
+                            dnumber=procs(k, snow_params%i_2m, i_gacs%id)*sdryfac
+                            procs(k, snow_params%i_2m, i_gacs%id)=dnumber
                          end if
                       end if ! l_kfsm
                       
                       dmass=pgaci_dry * cf_graupel !convert back to gridbox mean
-                      procs(graupel_params%i_1m, i_gaci%id)%column_data(k)=dmass
-                      procs(ice_params%i_1m, i_gaci%id)%column_data(k)=-dmass
+                      procs(k, graupel_params%i_1m, i_gaci%id)=dmass
+                      procs(k, ice_params%i_1m, i_gaci%id)=-dmass
                       if (ice_params%l_2m) then
-                         dnumber=procs(ice_params%i_2m, i_gaci%id)%column_data(k)*idryfac
-                         procs(ice_params%i_2m, i_gaci%id)%column_data(k)=dnumber
+                         dnumber=procs(k, ice_params%i_2m, i_gaci%id)*idryfac
+                         procs(k, ice_params%i_2m, i_gaci%id)=dnumber
                       end if
                    end if
                 else ! Wet growth mode so recalculate gacr, gshd
-                   if (abs(procs(graupel_params%i_1m, i_gacr%id)%column_data(k)) > &
+                   if (abs(procs(k, graupel_params%i_1m, i_gacr%id)) > &
                         thresh_small(graupel_params%i_1m)) then
                       dmass=(pgacr+pgwet-pgacsum) * cf_graupel !convert back to gridbox mean
                       if (dmass > 0.0) then
-                         procs(graupel_params%i_1m, i_gacr%id)%column_data(k)=dmass
-                         procs(rain_params%i_1m, i_gacr%id)%column_data(k)=-dmass
+                         procs(k, graupel_params%i_1m, i_gacr%id)=dmass
+                         procs(k, rain_params%i_1m, i_gacr%id)=-dmass
                       else
                          iproc=i_gshd
                          dmass=min(pgacw * cf_graupel, -1.0*dmass)
-                         procs(rain_params%i_1m, iproc%id)%column_data(k)=dmass
+                         procs(k, rain_params%i_1m, iproc%id)=dmass
                          if (rain_params%l_2m) then
                             dnumber=dmass/(rain_params%c_x*DR_melt**3)
-                            procs(rain_params%i_2m, iproc%id)%column_data(k)=dnumber
+                            procs(k, rain_params%i_2m, iproc%id)=dnumber
                          end if
                       end if
                    end if

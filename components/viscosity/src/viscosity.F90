@@ -33,6 +33,9 @@ module viscosity_mod
   logical :: l_tend_pr_tot_u, l_tend_pr_tot_v, l_tend_pr_tot_w
 
   public viscosity_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_u, tend_3d_u, l_tend_pr_tot_u, tend_pr_tot_u, l_tend_3d_v, tend_3d_v, l_tend_pr_tot_v, &
+       tend_pr_tot_v, l_tend_3d_w, tend_3d_w, l_tend_pr_tot_w, tend_pr_tot_w
   public perform_local_data_copy_for_vis, copy_halo_buffer_to_vis, copy_halo_buffer_to_vis_corners ! read by gpu_dyn
 
 contains

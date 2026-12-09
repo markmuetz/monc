@@ -7,9 +7,14 @@ module mphys_parameters
   real(wp) :: shipway_time, micro_time
 
   integer :: nxy_inner = 1 ! default inner loop size
+  ! GPU port: column slots in the per-column module workspaces (passive fields, distributions, process rates,
+  ! q fields ...). The CPU driver uses slots 1..nxy_inner; the GPU column driver uses 1..nxy_alloc, one per
+  ! column of a chunk. Set by the parent model before mphys_init; at least nxy_inner.
+  integer :: nxy_alloc = 1
 
   ! some numbers
   integer :: nz ! number of levels
+  !$acc declare create(nz)  ! GPU port
   integer :: nq ! number of q fields
 
 !$OMP THREADPRIVATE(nz,nq)
@@ -52,11 +57,11 @@ module mphys_parameters
                                                  ! weight is true
      ! pre-compute gamma terms for binary collection function
      real(wp) :: gam_2_mu, gam_3_mu              ! gamma terms used in accretion by binary collection function
-     real(wp) :: gam_2_mu_dx, gam_3_mu_dx    
+     real(wp) :: gam_2_mu_dx, gam_3_mu_dx
                                                  ! gamma terms used in accretion by binary collection function
                                                  ! when mass weight is true
      real(wp) :: gam_1_mu_dx_bx, gam_1_mu_dx     ! gamma terms for calculation of Vx and Vy in binary collection
-     ! 
+     !
   end type hydro_params
 
   type(hydro_params) :: cloud_params = hydro_params(   &
@@ -88,10 +93,11 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
        0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
+  !$acc declare create(cloud_params)  ! GPU port
 
   type(hydro_params) :: rain_params_orig = hydro_params(   &
        2,                                   & ! identifier unique to species
@@ -124,9 +130,9 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
-       0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection 
+       0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
 
     type(hydro_params) :: rain_params_kf = hydro_params(   &
@@ -159,7 +165,7 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
        0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
@@ -193,9 +199,9 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
-       0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection      
+       0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
 
   type(hydro_params) :: ice_params_kf = hydro_params(   &
@@ -227,7 +233,7 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
        0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
@@ -261,10 +267,11 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
-       0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection      
+       0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
+       !$acc declare create(snow_params)  ! GPU port
 
   type(hydro_params) :: graupel_params = hydro_params(   &
        5,                                   & ! identifier unique to species
@@ -296,25 +303,34 @@ module mphys_parameters
        0.0,                                 & ! gamma terms used in accretion by sweepout function when mass
                                               ! weight is true
        0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
-       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function 
+       0.0, 0.0,                            & ! gamma terms used in accretion by binary collection function
                                               ! when mass weight is true
        0.0, 0.0                             & ! gamma terms used for calculation of Vx and Vy in binary collection
        )
+       !$acc declare create(graupel_params)  ! GPU port
 
    type(hydro_params) :: rain_params
+   !$acc declare create(rain_params)  ! GPU port
    type(hydro_params) :: ice_params
+   !$acc declare create(ice_params)  ! GPU port
 
   ! second set of fallspeed parameters
   real(wp) :: a_i=1024.18
+  !$acc declare create(a_i)  ! GPU port
   real(wp) :: b_i=1.0
-  real(wp), allocatable :: a_s(:)
-  real(wp), allocatable :: b_s(:)
+  !$acc declare create(b_i)  ! GPU port
+  real(wp), allocatable :: a_s(:,:)
+  !$acc declare create(a_s)  ! GPU port
+  real(wp), allocatable :: b_s(:,:)
+  !$acc declare create(b_s)  ! GPU port
 
 !$OMP THREADPRIVATE(a_s, b_s)
 
   ! mass-diameter
   real(wp) :: c_r=pi*997.0/6.0
+  !$acc declare create(c_r)  ! GPU port
   real(wp) :: d_r=3.0
+  !$acc declare create(d_r)  ! GPU port
 
   ! fall-speed
   !  real(wp) :: a_r=4854.1
@@ -346,12 +362,16 @@ module mphys_parameters
 
   ! ventilation coefficients
   real(wp) :: vent_1=0.65
+  !$acc declare create(vent_1)  ! GPU port
   real(wp) :: vent_2=0.44
+  !$acc declare create(vent_2)  ! GPU port
 
   ! cloud droplet activation
   ! Twomey law C1s^K1
   real(wp) :: C1=100.0
+  !$acc declare create(c1)  ! GPU port
   real(wp) :: K1=0.4
+  !$acc declare create(k1)  ! GPU port
 
   ! ice-phase
   real(wp) :: nucleated_ice_radius
@@ -359,23 +379,35 @@ module mphys_parameters
 
 !  real(wp) :: DImax=0.000125  !< maximum ice diameter before autoconversion (m)
   real(wp) :: DImax=0.00005  !< maximum ice diameter before autoconversion (m)
+  !$acc declare create(dimax)  ! GPU port
   real(wp) :: DI2S=0.00005   !< mean size of ice particles autoconverting to snow (m)
+  !$acc declare create(di2s)  ! GPU port
   real(wp) :: tau_saut=60.0   !< Timescale for autoconversion of snow (s)
+  !$acc declare create(tau_saut)  ! GPU port
 
   real(wp) :: DSbrk=0.004     !< Threshold diameter for snow breakup (m)
+  !$acc declare create(dsbrk)  ! GPU port
   real(wp) :: tau_sbrk=60.0   !< Timescale for breakup of snow (s)
+  !$acc declare create(tau_sbrk)  ! GPU port
 
   real(wp) :: dN_hallet_mossop=350.0e6 !< Number of ice splinters formed per kg of rimed liquid (/kg)
+  !$acc declare create(dn_hallet_mossop)  ! GPU port
   real(wp) :: M0_hallet_mossop=1.0E-18 !< Mass of newly formed ice splinter (kg)
+  !$acc declare create(m0_hallet_mossop)  ! GPU port
 
   real(wp) :: coef_ice_breakup=280 !< Leading coefficient in ice-ice breakup
+  !$acc declare create(coef_ice_breakup)  ! GPU port
 
   real(wp) :: dN_droplet_shatter=5 !< Number of ejected fragment number formed per droplet shattering
+  !$acc declare create(dn_droplet_shatter)  ! GPU port
   real(wp) :: P_droplet_shatter=0.20 !< Maximum probability of droplet shattering
+  !$acc declare create(p_droplet_shatter)  ! GPU port
 
   real(wp) :: DR_melt=0.001   !< Mean diameter of rain from melt (m)
+  !$acc declare create(dr_melt)  ! GPU port
 
   real(wp) :: T_hom_freeze=-38 !< Temperature threshold for homogeneous freezing (C)
+  !$acc declare create(t_hom_freeze)  ! GPU port
 
   ! aerosol options
   real(wp) :: sigma_arc=1.5    !< width of distribution of aerosol activated in cloud+rain
@@ -392,4 +424,36 @@ module mphys_parameters
 
   ! Some fixed values used for checking for exact equality.
   real(wp), parameter :: ZERO_REAL_WP=0.0
+contains
+  ! GPU port sync begin (generated by gen_declares.py)
+  subroutine casim_sync_mphys_parameters()
+    ! GPU port: copy this module's variables read in device code to the device
+    !$acc update device(a_i)
+    !$acc update device(b_i)
+    !$acc update device(c1)
+    !$acc update device(c_r)
+    !$acc update device(cloud_params)
+    !$acc update device(coef_ice_breakup)
+    !$acc update device(d_r)
+    !$acc update device(di2s)
+    !$acc update device(dimax)
+    !$acc update device(dn_droplet_shatter)
+    !$acc update device(dn_hallet_mossop)
+    !$acc update device(dr_melt)
+    !$acc update device(dsbrk)
+    !$acc update device(graupel_params)
+    !$acc update device(ice_params)
+    !$acc update device(k1)
+    !$acc update device(m0_hallet_mossop)
+    !$acc update device(nz)
+    !$acc update device(p_droplet_shatter)
+    !$acc update device(rain_params)
+    !$acc update device(snow_params)
+    !$acc update device(t_hom_freeze)
+    !$acc update device(tau_saut)
+    !$acc update device(tau_sbrk)
+    !$acc update device(vent_1)
+    !$acc update device(vent_2)
+  end subroutine casim_sync_mphys_parameters
+  ! GPU port sync end
 end module mphys_parameters

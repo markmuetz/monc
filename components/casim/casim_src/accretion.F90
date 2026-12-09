@@ -36,6 +36,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -46,8 +47,8 @@ contains
     real(wp), intent(in) :: qfields(:,:)     !< hydrometeor fields
     real(wp), intent(in) :: cffields(:,:)     ! < cloud fractions
     real(wp), intent(in) :: aerofields(:,:)  !< aerosol fields
-    type(process_rate), intent(inout), target :: procs(:,:)         !< hydrometeor process rates
-    type(process_rate), intent(inout), target :: aerosol_procs(:,:) !< aerosol process rates
+    real(wp), intent(inout), target :: procs(:,:,:)         !< hydrometeor process rates
+    real(wp), intent(inout), target :: aerosol_procs(:,:,:) !< aerosol process rates
     type(hydro_params), intent(in) :: params !< parameters describing hydrometor size distribution/fallspeeds etc.
 
     ! Local Variables
@@ -128,9 +129,9 @@ contains
              endif
              
           else
-             n0=dist_n0(k,params%id)
-             mu=dist_mu(k,params%id)
-             lam=dist_lambda(k,params%id)
+             n0=dist_n0(k,params%id, ixy_inner)
+             mu=dist_mu(k,params%id, ixy_inner)
+             lam=dist_lambda(k,params%id, ixy_inner)
              dmass=sweepout(n0, lam, mu, params, rho(k,ixy_inner))*cloud_mass
           end if
           
@@ -146,10 +147,10 @@ contains
           end if
           
           
-          procs(i_ql, i_pracw%id)%column_data(k)=-dmass
-          procs(i_qr, i_pracw%id)%column_data(k)=dmass
+          procs(k, i_ql, i_pracw%id)=-dmass
+          procs(k, i_qr, i_pracw%id)=dmass
           if (l_2mc) then
-             procs(i_nl, i_pracw%id)%column_data(k)=-dnumber
+             procs(k, i_nl, i_pracw%id)=-dnumber
           end if
        
       ! if (l_3mr) then
@@ -171,11 +172,11 @@ contains
     if (l_aacc .and. l_process) then
        if (active_rain(isol)) then
           do k = 1, ubound(qfields,1)
-             dmass = procs(i_qr, i_pracw%id)%column_data(k)
+             dmass = procs(k, i_qr, i_pracw%id)
              if (dmass /= 0.0_wp .and. qfields(k, i_ql) > 0.0_wp) then
                 damass=dmass/qfields(k, i_ql)*aerofields(k,i_am4)
-                aerosol_procs(i_am4, i_aacw%id)%column_data(k)=-damass
-                aerosol_procs(i_am5, i_aacw%id)%column_data(k)=damass
+                aerosol_procs(k, i_am4, i_aacw%id)=-damass
+                aerosol_procs(k, i_am5, i_aacw%id)=damass
              end if
           enddo
        end if

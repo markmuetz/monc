@@ -41,6 +41,14 @@ implicit none
   integer :: iqv=0, iql=0, iqr=0, iqi=0, iqs=0, iqg=0
 
  public pwadvection_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_u, tend_3d_u, l_tend_pr_tot_u, tend_pr_tot_u, l_tend_3d_v, tend_3d_v, l_tend_pr_tot_v, &
+       tend_pr_tot_v, l_tend_3d_w, tend_3d_w, l_tend_pr_tot_w, tend_pr_tot_w, l_tend_3d_th, tend_3d_th, &
+       l_tend_pr_tot_th, tend_pr_tot_th, l_tend_3d_qv, tend_3d_qv, l_tend_pr_tot_qv, tend_pr_tot_qv, &
+       l_tend_3d_ql, tend_3d_ql, l_tend_pr_tot_ql, tend_pr_tot_ql, l_tend_3d_qi, tend_3d_qi, &
+       l_tend_pr_tot_qi, tend_pr_tot_qi, l_tend_3d_qr, tend_3d_qr, l_tend_pr_tot_qr, tend_pr_tot_qr, &
+       l_tend_3d_qs, tend_3d_qs, l_tend_pr_tot_qs, tend_pr_tot_qs, l_tend_3d_qg, tend_3d_qg, &
+       l_tend_pr_tot_qg, tend_pr_tot_qg, l_tend_3d_tabs, tend_3d_tabs, l_tend_pr_tot_tabs, tend_pr_tot_tabs
  public advect_flow, advect_th, advect_q, l_toplevel ! read by gpu_dyn
 contains
 

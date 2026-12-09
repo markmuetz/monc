@@ -14,6 +14,7 @@ contains
   !
   function MNtoRm(M, N, density, sigma)   
 
+    !$acc routine seq
     implicit none
 
     real(wp), intent(in) :: M, N, density, sigma

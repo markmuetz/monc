@@ -16,6 +16,7 @@ USE variable_precision, ONLY: wp
 USE yomhook,  ONLY: lhook, dr_hook
 USE parkind1, ONLY: jprb, jpim
 
+!$acc routine seq
 IMPLICIT NONE
 
 INTEGER,  INTENT(IN)  :: k

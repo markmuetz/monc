@@ -28,6 +28,7 @@ module mphys_switches
   ! each digit represents the number of moments of cloud, rain, ice, snow, graupel
   ! respectively.  E.g. 23000 would use double moment cloud and triple moment rain
   integer :: option = 22222
+  !$acc declare create(option)  ! GPU port
 
   !-------------------------------------------------
   ! Switches to determine what aerosol we should use
@@ -48,38 +49,48 @@ module mphys_switches
   ! do we want to carry a separate activated category in rain?
   ! (/ for soluble aerosol /)
   logical :: active_rain(1) = (/.false./)
+  !$acc declare create(active_rain)  ! GPU port
   ! do we want to retain information amout activated number
   ! so that we can use this to replenish aerosol (rather than
   ! using the processed hydrometeor numbers)
   ! (/ for soluble aerosol, for insoluble aerosol /)
   logical :: active_number(2) = (/.false., .false./)
   logical :: l_warm = .false.  ! Only use warm rain microphysics
+  !$acc declare create(l_warm)  ! GPU port
 
   logical :: l_cfrac_casim_diag_scheme = .false. ! Use diagnostic cloud scheme
+  !$acc declare create(l_cfrac_casim_diag_scheme)  ! GPU port
 
   logical :: l_prf_cfrac = .true. ! Paul Field's new Smith Cloud Fraction
+  !$acc declare create(l_prf_cfrac)  ! GPU port
                                    ! scheme
 
   logical :: l_adjust_D0 = .true.  !adjust the psd in distributions
+  !$acc declare create(l_adjust_d0)  ! GPU port
   
   logical :: l_kk00 = .true.  ! true=use KK2000 autoconv+accretion, false=use KK2013
+  !$acc declare create(l_kk00)  ! GPU port
 
 ! Flag to decide whether to transfer the evaporating aerosol based on whether 
 ! it is less or more than halfway between the sizes of accum and coarse modes
 ! This is True (Dan Grosvenor Bug) in the package branch
 ! Turn to false to turn off Dan's bug fix
   logical :: l_aeroproc_midway =.FALSE.
+  !$acc declare create(l_aeroproc_midway)  ! GPU port
 
   logical :: l_aeroproc_no_coarse =.false.
   logical :: l_bypass_which_mode = .FALSE. ! DPG - bypass which_mode_to_use and
+  !$acc declare create(l_bypass_which_mode)  ! GPU port
                                           !put all evaporated aeroosl in either
                                           !accum or coarse mode
 !DPG - option of where to transfer aerosol from evap; 1=accum mode (default),
 !2 = coarse, anything else = keep mass in activated mode
 !(but transfer number to the mode selected by iact_mode below)  
   integer :: iopt_which_mode=1  
+  !$acc declare create(iopt_which_mode)  ! GPU port
 
   logical :: l_ukca_casim = .false. ! CASIM is coupled to UKCA. 
+  !$acc declare create(l_ukca_casim)  ! GPU port
   ! This is set to false, but needs setting to .true. if l_ukca
   ! is true in the UM. This is done in init_casim_run_mod.F90
 
@@ -92,49 +103,76 @@ module mphys_switches
   integer :: ihyg=3
   ! index to determine if something is a soluble(ccn) or insoluble(IN) (NB currently can't be both)
   integer :: isol=1
+  !$acc declare create(isol)  ! GPU port
   integer :: iinsol=2
   ! ONLY for ARG. 0: don't activate in-cloud, 1: activate in-cloud as per
   ! ARG default. 2: use smaller smax out of ARG smax and the smax calculated
   ! from existing cloud droplets
   integer :: activate_in_cloud=1!2
+  !$acc declare create(activate_in_cloud)  ! GPU port
 
   ! standard hydrometeor indices
   integer :: i_qv  = 0 ! water vapour
+  !$acc declare create(i_qv)  ! GPU port
   integer :: i_ql  = 0 ! cloud liquid mass
+  !$acc declare create(i_ql)  ! GPU port
   integer :: i_nl  = 0 ! cloud liquid number
+  !$acc declare create(i_nl)  ! GPU port
   integer :: i_qr  = 0 ! rain mass
+  !$acc declare create(i_qr)  ! GPU port
   integer :: i_nr  = 0 ! rain number
+  !$acc declare create(i_nr)  ! GPU port
   integer :: i_m3r = 0 ! rain 3rd moment
+  !$acc declare create(i_m3r)  ! GPU port
   integer :: i_qi  = 0 ! ice mass
+  !$acc declare create(i_qi)  ! GPU port
   integer :: i_ni  = 0 ! ice number
+  !$acc declare create(i_ni)  ! GPU port
   integer :: i_qs  = 0 ! snow mass
+  !$acc declare create(i_qs)  ! GPU port
   integer :: i_ns  = 0 ! snow number
+  !$acc declare create(i_ns)  ! GPU port
   integer :: i_m3s = 0 ! snow 3rd moment
+  !$acc declare create(i_m3s)  ! GPU port
   integer :: i_qg  = 0 ! graupel mass
+  !$acc declare create(i_qg)  ! GPU port
   integer :: i_ng  = 0 ! graupel number
+  !$acc declare create(i_ng)  ! GPU port
   integer :: i_m3g = 0 ! graupel 3rd moment
+  !$acc declare create(i_m3g)  ! GPU port
   integer :: i_qh  = 0 ! hail mass
   integer :: i_nh  = 0 ! hail number
   integer :: i_m3h = 0 ! graupel 3rd moment
   integer :: i_th  = 0 ! theta
+  !$acc declare create(i_th)  ! GPU port
   
   !cloud fraction indices (fixed)
   integer :: i_cfl=1 !liquid
+  !$acc declare create(i_cfl)  ! GPU port
   integer :: i_cfr=2 !rain
+  !$acc declare create(i_cfr)  ! GPU port
   integer :: i_cfi=3 !ice
+  !$acc declare create(i_cfi)  ! GPU port
   integer :: i_cfs=4 !snow
+  !$acc declare create(i_cfs)  ! GPU port
   integer :: i_cfg=5 !graupel
+  !$acc declare create(i_cfg)  ! GPU port
   
   
 
   ! information about location indices of different moments
   integer :: i_qstart = 1 ! First index in for q variables (always 1)
+  !$acc declare create(i_qstart)  ! GPU port
   integer :: i_nstart     ! First index in for n variables
+  !$acc declare create(i_nstart)  ! GPU port
   integer :: i_m3start    ! First index in for m3 variables
+  !$acc declare create(i_m3start)  ! GPU port
   integer :: i_hstart = 3 ! First index in for hydrometeors (always 3)
 
   integer :: ntotalq   ! total number of q variables (includes theta and qv)
+  !$acc declare create(ntotalq)  ! GPU port
   integer :: ntotala   ! total number of aerosol variables
+  !$acc declare create(ntotala)  ! GPU port
 
   integer :: nactivea  ! total number of active aerosol(soluble) variables
   integer :: nactived  ! total number of active aerosol(insoluble) variables
@@ -148,33 +186,51 @@ module mphys_switches
 
   ! logicals for moments
   logical :: l_2mc = .false.
+  !$acc declare create(l_2mc)  ! GPU port
   logical :: l_2mr = .false.
+  !$acc declare create(l_2mr)  ! GPU port
   logical :: l_3mr = .false.
 
   logical :: l_2mi = .false.
+  !$acc declare create(l_2mi)  ! GPU port
   logical :: l_2ms = .false.
+  !$acc declare create(l_2ms)  ! GPU port
   logical :: l_3ms = .false.
   logical :: l_2mg = .false.
+  !$acc declare create(l_2mg)  ! GPU port
   logical :: l_3mg = .false.
 
   ! aerosol indices (soluble)
   integer :: i_am1 = 0    ! aitken aerosol mass
+  !$acc declare create(i_am1)  ! GPU port
   integer :: i_an1 = 0    ! aitken aerosol number
+  !$acc declare create(i_an1)  ! GPU port
   integer :: i_am2 = 0    ! accumulation aerosol mass
+  !$acc declare create(i_am2)  ! GPU port
   integer :: i_an2 = 0    ! accumulation aerosol number
+  !$acc declare create(i_an2)  ! GPU port
   integer :: i_am3 = 0    ! coarse aerosol mass
+  !$acc declare create(i_am3)  ! GPU port
   integer :: i_an3 = 0    ! coarse aerosol number
+  !$acc declare create(i_an3)  ! GPU port
   integer :: i_am4 = 0    ! activated aerosol mass
+  !$acc declare create(i_am4)  ! GPU port
   integer :: i_am5 = 0    ! activated aerosol mass (in rain)
+  !$acc declare create(i_am5)  ! GPU port
 
   ! aerosol indices (insoluble)
   integer :: i_am6 = 0    ! dust mass
+  !$acc declare create(i_am6)  ! GPU port
   integer :: i_an6 = 0    ! dust number
+  !$acc declare create(i_an6)  ! GPU port
   integer :: i_am7 = 0    ! activated dust mass
+  !$acc declare create(i_am7)  ! GPU port
 
   ! aerosol indices (soluble/insoluble)
   integer :: i_am8 = 0    ! soluble mass in ice (incl. snow/graupel)
+  !$acc declare create(i_am8)  ! GPU port
   integer :: i_am9 = 0    ! dust mass in water (cloud/rain)
+  !$acc declare create(i_am9)  ! GPU port
 
   ! aerosol indices (accumulation mode insoluble)
   integer :: i_am10 = 0    ! dust mass (accum)
@@ -182,7 +238,9 @@ module mphys_switches
 
   ! aerosol indices (activated number)
   integer :: i_an11 = 0    ! soluble
+  !$acc declare create(i_an11)  ! GPU port
   integer :: i_an12 = 0    ! insoluble
+  !$acc declare create(i_an12)  ! GPU port
 
   ! aerosol indices (hygroscopicity of soluble modes)
   integer :: i_ak1 = 0 ! Aitken
@@ -217,16 +275,20 @@ module mphys_switches
   type(complexity), save :: aero_complexity
 
   type(aerosol_index), save :: aero_index
+  !$acc declare create(aero_index)  ! GPU port
 
   ! substepping
   real(wp) :: max_step_length = 10.0
+  !$acc declare create(max_step_length)  ! GPU port
   real(wp) :: max_sed_length = 2.0
+  !$acc declare create(max_sed_length)  ! GPU port
   
   ! Switch used to determine whether gamma functions  computed for each timestep (true) 
   ! or at initialisation. Default is false, since precomputing the gamma functions results in 
   ! significant compute speed up and reduces the need for timestep lookups, which is beneficial 
   ! to GPUs. In general this should only be true when 3-moment or diagnostic shape is used
   logical :: l_gamma_online = .false. 
+  !$acc declare create(l_gamma_online)  ! GPU port
   logical :: l_subseds_maxv = .false.
 
   ! Switch to use eulexp sedimentation, which is based on the sedimentation from the
@@ -235,42 +297,56 @@ module mphys_switches
   ! Note: This has only been tested with single moment and double moment, not sure how this 
   !       works with three moment stuff
   logical :: l_sed_eulexp = .true.
+  !$acc declare create(l_sed_eulexp)  ! GPU port
 
   real(wp) :: cfl_vt_max = 1.0
   
   !mixed-phase overlap factor (1=max overlap, 0=min overlap) for cloud fraction
   real(wp) :: mpof = 0.5 
+  !$acc declare create(mpof)  ! GPU port
   
   logical :: l_srg = .false. ! if true snow collecting rain makes graupel, otherwise makes snow
+  !$acc declare create(l_srg)  ! GPU port
   logical :: l_reisner_graupel_embryo = .false. ! if true use Reisner et al. 1998 QJRMS approach making graupel embryos 
+  !$acc declare create(l_reisner_graupel_embryo)  ! GPU port
 
   ! process switches
   ! Some of these switches are obsolete or inactive - review these
   ! and then remove this message
 
   logical :: l_abelshipway=.true.
+  !$acc declare create(l_abelshipway)  ! GPU port
   logical :: l_sed_3mdiff=.false.
   ! logicals to set 1M sedimentation for 2M or 3M configurations
   logical :: l_sed_icecloud_as_1m=.false.
+  !$acc declare create(l_sed_icecloud_as_1m)  ! GPU port
   logical :: l_sed_rain_1m = .false.
+  !$acc declare create(l_sed_rain_1m)  ! GPU port
   logical :: l_sed_snow_1m = .false.
+  !$acc declare create(l_sed_snow_1m)  ! GPU port
   logical :: l_sed_graupel_1m = .false.
+  !$acc declare create(l_sed_graupel_1m)  ! GPU port
   logical :: l_cons=.false.
   logical :: l_inuc=.true.
 
   logical :: l_sg             = .true.  ! run with snow and graupel
+  !$acc declare create(l_sg)  ! GPU port
   logical :: l_g              = .true.  ! run with graupel
+  !$acc declare create(l_g)  ! GPU port
   logical :: l_halletmossop   = .true.
   logical :: l_sip_icebreakup = .false.
   logical :: l_sip_dropletshatter = .false.
   logical :: l_no_pgacs_in_sumprocs = .false. ! If running ice breakup then no pgacs added in sumprocs
+  !$acc declare create(l_no_pgacs_in_sumprocs)  ! GPU port
 
   logical :: l_harrington     = .false.  ! Use Jerry's method for ice autoconvertion
+  !$acc declare create(l_harrington)  ! GPU port
 
   logical :: l_condensation   = .true.  ! condense water
   logical :: l_evaporation    = .true.  ! evaporate rain
   logical :: l_rain           = .true.  ! rain sources
   logical :: l_sed            = .true.  ! sedimentation
+  !$acc declare create(l_sed)  ! GPU port
   logical :: l_boussinesq     = .false. ! set rho=1 everywhere
   integer :: diag_mu_option   = -999    ! select diagnostic mu           &
 
@@ -278,14 +354,22 @@ module mphys_switches
   logical :: l_imelt          = .true.  ! melting of ice/snow/graupel
   logical :: l_iacw           = .true.  ! ice/snow/graupel accumulation cloud water
   logical :: l_idep           = .true.  ! deposition of ice/snow/graupel
+  !$acc declare create(l_idep)  ! GPU port
   logical :: l_isub           = .true.  ! sublimation of ice/snow/graupel
+  !$acc declare create(l_isub)  ! GPU port
 
   logical :: l_pos1           = .true.   ! switch on positivity check
+  !$acc declare create(l_pos1)  ! GPU port
   logical :: l_pos2           = .true.   ! switch on positivity check
+  !$acc declare create(l_pos2)  ! GPU port
   logical :: l_pos3           = .true.   ! switch on positivity check
+  !$acc declare create(l_pos3)  ! GPU port
   logical :: l_pos4           = .true.   ! switch on positivity check
+  !$acc declare create(l_pos4)  ! GPU port
   logical :: l_pos5           = .true.   ! switch on positivity check
+  !$acc declare create(l_pos5)  ! GPU port
   logical :: l_pos6           = .true.   ! switch on positivity check
+  !$acc declare create(l_pos6)  ! GPU port
 
   logical, target :: l_pcond   = .true.  ! Condensation
   logical, target :: l_praut   = .true.  ! Autoconversion cloud -> rain
@@ -331,10 +415,14 @@ module mphys_switches
   logical, target :: l_pimlt   = .true.  ! ice melting
 
   logical :: l_tidy_conserve_E = .true.  !fixed in qtidy (missing exner)
+  !$acc declare create(l_tidy_conserve_e)  ! GPU port
   logical :: l_tidy_conserve_q = .true.
+  !$acc declare create(l_tidy_conserve_q)  ! GPU port
   logical :: l_tidy_negonly    = .true.  ! Only tidy up negative (i.e. not small) values 
+  !$acc declare create(l_tidy_negonly)  ! GPU port
 
   logical :: l_preventsmall = .false.  ! Modify tendencies to prevent production of small quantities
+  !$acc declare create(l_preventsmall)  ! GPU port
 
   type :: process_switch
      logical, pointer :: l_pcond ! Condensation
@@ -384,14 +472,19 @@ module mphys_switches
   type(process_switch), save, target :: pswitch
 
   real(wp) :: contact_efficiency = 0.0001   ! Arbitrary efficiency for contact nucleation
+  !$acc declare create(contact_efficiency)  ! GPU port
   real(wp) :: immersion_efficiency = 1.0 ! Arbitrary efficiency for immersion/condensation freezing
+  !$acc declare create(immersion_efficiency)  ! GPU port
 
   real(wp) :: max_mu = 35.0 ! Maximum value of shape parameter
+  !$acc declare create(max_mu)  ! GPU port
   real(wp) :: max_mu_frac = 0.75 ! Fraction of maximum value of shape parameter at which psd limitation kicks in
+  !$acc declare create(max_mu_frac)  ! GPU port
   ! (I l_limit_psd=.true.)
   real(wp) :: fix_mu = 2.5 ! Fixed value for shape parameter (1M/2M)
 
   logical :: l_inhom_revp = .true.  ! Inhomogeneous evaporation of raindrop
+  !$acc declare create(l_inhom_revp)  ! GPU port
 
   ! Aerosol-cloud switches
   integer :: aerosol_option = 0 ! Determines how many aerosol modes to use
@@ -403,9 +496,13 @@ module mphys_switches
   !   insoluble_modes(:) = (/ 0, 2/)
 
   logical :: l_separate_rain=.false.   ! Use a separate rain category for active aerosol
+  !$acc declare create(l_separate_rain)  ! GPU port
   logical :: l_process=.false.         ! process aerosol and/or dust
+  !$acc declare create(l_process)  ! GPU port
   logical :: l_passivenumbers=.false.  ! Use passive numbers in aerosol recovery
+  !$acc declare create(l_passivenumbers)  ! GPU port
   logical :: l_passivenumbers_ice=.false.  ! Use passive numbers in ice aerosol recovery
+  !$acc declare create(l_passivenumbers_ice)  ! GPU port
   integer :: process_level = 0
   ! 0: no processing:      l_process=l_passivenumbers=.false.
   ! 1: passive processing: l_process=l_passivenumbers=.true.
@@ -414,10 +511,13 @@ module mphys_switches
 
   ! aerosol process switches
   logical, target :: l_aacc=.true.
+  !$acc declare create(l_aacc)  ! GPU port
   logical, target :: l_ased=.true.
+  !$acc declare create(l_ased)  ! GPU port
   logical, target :: l_dsaut=.true.
   logical, target :: l_aact = .true.   ! activation
   logical, target :: l_aaut = .true.   ! autoconversion
+  !$acc declare create(l_aaut)  ! GPU port
   logical, target :: l_aacw = .true.   ! accretion cloud by rain
   logical, target :: l_aevp = .true.   ! evaporation of cloudd
   logical, target :: l_asedr = .true.  ! sedimentation of rain
@@ -481,15 +581,19 @@ module mphys_switches
   type(aerosol_switch), save, target :: aswitch
  
   logical :: l_raci_g = .true. ! Allow rain collecting ice to go to graupel if rain mass is significant
+  !$acc declare create(l_raci_g)  ! GPU port
   ! Goes to snow otherwise
 
   logical :: l_onlycollect = .false. ! Only do collection processes and sedimentation
+  !$acc declare create(l_onlycollect)  ! GPU port
 
   integer :: i_aerosed_method = 1 ! method to use for aerosol sedimentation
+  !$acc declare create(i_aerosed_method)  ! GPU port
   ! 1= Use hydrometeor mass fallspeeds
 
   ! cloud activation
   integer :: iopt_act=0
+  !$acc declare create(iopt_act)  ! GPU port
   ! 0=fixed_cloud
   ! 1=90% of total aerosol number
   ! 2=Twomey
@@ -509,16 +613,20 @@ module mphys_switches
 
   ! ice - nucleation
   integer :: iopt_inuc = 1
+  !$acc declare create(iopt_inuc)  ! GPU port
 
   logical :: l_itotsg = .false. ! Consider existing snow and graupel numbers when nucleating ice
 
   logical :: l_passive = .false. ! only do sedimentation and don't apply conversions
+  !$acc declare create(l_passive)  ! GPU port
 
   logical :: l_passive3m = .false. ! Don't use 3rd moment to determine distribution parameters
 
   logical :: l_limit_psd = .true. ! limit distribution parameters to prevent large mean particle sizes
+  !$acc declare create(l_limit_psd)  ! GPU port
 
   logical :: l_nudge_to_cooper = .true. ! nudge the addition of ice number concentration back to the Cooper curve
+  !$acc declare create(l_nudge_to_cooper)  ! GPU port
 
   ! Some checks are made to ensure consistency, this will
   ! override them (but only to be used by Ben and Adrian!)
@@ -528,8 +636,123 @@ module mphys_switches
   ! If false, then we fix na and nb (c.f. the LEM microphysics)
 
   logical :: l_kfsm = .false. ! Switch for Kalli's single moment code.
+  !$acc declare create(l_kfsm)  ! GPU port
 
 contains
+  ! GPU port sync begin (generated by gen_declares.py)
+  subroutine casim_sync_mphys_switches()
+    ! GPU port: copy this module's variables read in device code to the device
+    !$acc update device(activate_in_cloud)
+    !$acc update device(active_rain)
+    !$acc update device(aero_index)
+    !$acc update device(contact_efficiency)
+    !$acc update device(i_aerosed_method)
+    !$acc update device(i_am1)
+    !$acc update device(i_am2)
+    !$acc update device(i_am3)
+    !$acc update device(i_am4)
+    !$acc update device(i_am5)
+    !$acc update device(i_am6)
+    !$acc update device(i_am7)
+    !$acc update device(i_am8)
+    !$acc update device(i_am9)
+    !$acc update device(i_an1)
+    !$acc update device(i_an11)
+    !$acc update device(i_an12)
+    !$acc update device(i_an2)
+    !$acc update device(i_an3)
+    !$acc update device(i_an6)
+    !$acc update device(i_cfg)
+    !$acc update device(i_cfi)
+    !$acc update device(i_cfl)
+    !$acc update device(i_cfr)
+    !$acc update device(i_cfs)
+    !$acc update device(i_m3g)
+    !$acc update device(i_m3r)
+    !$acc update device(i_m3s)
+    !$acc update device(i_m3start)
+    !$acc update device(i_ng)
+    !$acc update device(i_ni)
+    !$acc update device(i_nl)
+    !$acc update device(i_nr)
+    !$acc update device(i_ns)
+    !$acc update device(i_nstart)
+    !$acc update device(i_qg)
+    !$acc update device(i_qi)
+    !$acc update device(i_ql)
+    !$acc update device(i_qr)
+    !$acc update device(i_qs)
+    !$acc update device(i_qstart)
+    !$acc update device(i_qv)
+    !$acc update device(i_th)
+    !$acc update device(immersion_efficiency)
+    !$acc update device(iopt_act)
+    !$acc update device(iopt_inuc)
+    !$acc update device(iopt_which_mode)
+    !$acc update device(isol)
+    !$acc update device(l_2mc)
+    !$acc update device(l_2mg)
+    !$acc update device(l_2mi)
+    !$acc update device(l_2mr)
+    !$acc update device(l_2ms)
+    !$acc update device(l_aacc)
+    !$acc update device(l_aaut)
+    !$acc update device(l_abelshipway)
+    !$acc update device(l_adjust_d0)
+    !$acc update device(l_aeroproc_midway)
+    !$acc update device(l_ased)
+    !$acc update device(l_bypass_which_mode)
+    !$acc update device(l_cfrac_casim_diag_scheme)
+    !$acc update device(l_g)
+    !$acc update device(l_gamma_online)
+    !$acc update device(l_harrington)
+    !$acc update device(l_idep)
+    !$acc update device(l_inhom_revp)
+    !$acc update device(l_isub)
+    !$acc update device(l_kfsm)
+    !$acc update device(l_kk00)
+    !$acc update device(l_limit_psd)
+    !$acc update device(l_no_pgacs_in_sumprocs)
+    !$acc update device(l_nudge_to_cooper)
+    !$acc update device(l_onlycollect)
+    !$acc update device(l_passive)
+    !$acc update device(l_passivenumbers)
+    !$acc update device(l_passivenumbers_ice)
+    !$acc update device(l_pos1)
+    !$acc update device(l_pos2)
+    !$acc update device(l_pos3)
+    !$acc update device(l_pos4)
+    !$acc update device(l_pos5)
+    !$acc update device(l_pos6)
+    !$acc update device(l_preventsmall)
+    !$acc update device(l_prf_cfrac)
+    !$acc update device(l_process)
+    !$acc update device(l_raci_g)
+    !$acc update device(l_reisner_graupel_embryo)
+    !$acc update device(l_sed)
+    !$acc update device(l_sed_eulexp)
+    !$acc update device(l_sed_graupel_1m)
+    !$acc update device(l_sed_icecloud_as_1m)
+    !$acc update device(l_sed_rain_1m)
+    !$acc update device(l_sed_snow_1m)
+    !$acc update device(l_separate_rain)
+    !$acc update device(l_sg)
+    !$acc update device(l_srg)
+    !$acc update device(l_tidy_conserve_e)
+    !$acc update device(l_tidy_conserve_q)
+    !$acc update device(l_tidy_negonly)
+    !$acc update device(l_ukca_casim)
+    !$acc update device(l_warm)
+    !$acc update device(max_mu)
+    !$acc update device(max_mu_frac)
+    !$acc update device(max_sed_length)
+    !$acc update device(max_step_length)
+    !$acc update device(mpof)
+    !$acc update device(ntotala)
+    !$acc update device(ntotalq)
+    !$acc update device(option)
+  end subroutine casim_sync_mphys_switches
+  ! GPU port sync end
 
   subroutine set_mphys_switches(in_option, in_aerosol_option)
 

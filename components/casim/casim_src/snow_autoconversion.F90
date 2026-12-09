@@ -32,6 +32,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='SAUT'
@@ -41,7 +42,7 @@ contains
     integer, intent(in) :: nz
     logical, intent(in) :: l_Tcold(:) 
     real(wp), intent(in) :: qfields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     real(wp) :: dmass, dnumber
 !   real(wp) :: dm1,dm2,dm3
@@ -75,8 +76,8 @@ contains
         end if
           
         if (ice_mass >= thresh_small(i_qi) .and. ice_number >= thresh_small(i_ni)) then
-          ice_mu=dist_mu(k,ice_params%id)
-          ice_lam=dist_lambda(k,ice_params%id)
+          ice_mu=dist_mu(k,ice_params%id, ixy_inner)
+          ice_lam=dist_lambda(k,ice_params%id, ixy_inner)
              
           lami_min=(1.0 + ice_mu)/DImax
              
@@ -122,14 +123,14 @@ contains
               !   dm3=dm3/dt
               ! end if
                
-              procs(i_qi, i_saut%id)%column_data(k)=-dmass
-              procs(i_qs, i_saut%id)%column_data(k)=dmass
+              procs(k, i_qi, i_saut%id)=-dmass
+              procs(k, i_qs, i_saut%id)=dmass
                 
               if (ice_params%l_2m) then
-                 procs(i_ni, i_saut%id)%column_data(k)=-dnumber
+                 procs(k, i_ni, i_saut%id)=-dnumber
               end if
               if (snow_params%l_2m) then
-                procs(i_ns, i_saut%id)%column_data(k)=dnumber
+                procs(k, i_ns, i_saut%id)=dnumber
               end if
               ! if (snow_params%l_3m) then
               !   procs(i_m3s, i_saut%id)%column_data(k)=dm3

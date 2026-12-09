@@ -36,6 +36,8 @@ module ideal_squall_mod
 
 
   public ideal_squall_get_descriptor
+  ! read by gpu_dyn's kernel of the timestep callback
+  public alpha_george, force_width, force_z_centre, spinup_time, transition_time, xdmp
 contains
 
   type(component_descriptor_type) function ideal_squall_get_descriptor()

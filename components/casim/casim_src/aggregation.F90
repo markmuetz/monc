@@ -28,13 +28,14 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
     integer, intent(in) :: ixy_inner
     real(wp), intent(in) :: dt           !! dt NEEDED for 3rd moment code
     real(wp), intent(in), target :: qfields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! Local variables
     real(wp) :: dnumber, Dr, Eff
@@ -88,7 +89,7 @@ contains
                  !CFL limitation 
                 dnumber=rain_number * min( dnumber*dt/rain_number, 0.5  )/dt                            
              end if
-             procs(i_nr, i_pracr%id)%column_data(k)=-dnumber
+             procs(k, i_nr, i_pracr%id)=-dnumber
 
             ! if (l_3mr) then
             !    m1=rain_mass/rain_params%c_x
@@ -124,6 +125,7 @@ contains
     USE parkind1, ONLY: jprb, jpim
     USE special, only: Gammafunc
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -133,7 +135,7 @@ contains
     logical, intent(in) :: l_Tcold(:)   
     type(hydro_params), intent(in) :: params
     real(wp), intent(in), target :: qfields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! Local variables
     type(process_name) :: iproc ! processes selected depending on which species we're modifying
@@ -172,9 +174,9 @@ contains
 
           if (mass > thresh_small(params%i_1m) .and. params%l_2m) then ! if no significant ice, we don't bother
 
-             n0=dist_n0(k,params%id)
-             mu=dist_mu(k,params%id)
-             lam=dist_lambda(k,params%id)
+             n0=dist_n0(k,params%id, ixy_inner)
+             mu=dist_mu(k,params%id, ixy_inner)
+             lam=dist_lambda(k,params%id, ixy_inner)
 
              n0=n0*(lam**(mu+1.0))/(GammaFunc(1.0+mu))
 
@@ -194,7 +196,7 @@ contains
                  min( -dnumber*dt/qfields(k, i_ns), 0.5  )/dt            
 
       
-             procs(params%i_2m, iproc%id)%column_data(k)=dnumber
+             procs(k, params%i_2m, iproc%id)=dnumber
           end if
        end if
     enddo

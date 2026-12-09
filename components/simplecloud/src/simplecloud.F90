@@ -36,6 +36,10 @@ implicit none
   logical :: l_tend_pr_tot_th,l_tend_pr_tot_qv,l_tend_pr_tot_ql,l_tend_pr_tot_tabs
 
   public simplecloud_get_descriptor, iqv, iql, k_cloudmax ! module data read by gpu_dyn
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_th, tend_3d_th, l_tend_pr_tot_th, tend_pr_tot_th, l_tend_3d_qv, tend_3d_qv, &
+       l_tend_pr_tot_qv, tend_pr_tot_qv, l_tend_3d_ql, tend_3d_ql, l_tend_pr_tot_ql, tend_pr_tot_ql, &
+       l_tend_3d_tabs, tend_3d_tabs, l_tend_pr_tot_tabs, tend_pr_tot_tabs
 
 contains
 

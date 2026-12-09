@@ -24,6 +24,7 @@ MODULE yomhook
 CONTAINS
 
   SUBROUTINE dr_hook(name,code,handle)
+    !$acc routine seq
     IMPLICIT NONE
 
     !Arguments

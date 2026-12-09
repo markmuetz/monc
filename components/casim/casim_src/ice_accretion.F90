@@ -1,6 +1,6 @@
 module ice_accretion
 use variable_precision, only: wp, iwp
-use mphys_die, only: throw_mphys_error, incorrect_opt, std_msg
+use mphys_die, only: mphys_flag_error, throw_mphys_error, incorrect_opt, std_msg
 use passive_fields, only: rho, TdegC, TdegK
 use mphys_switches, only: l_process,   &
      cloud_params, rain_params,  ice_params, snow_params, &
@@ -36,6 +36,7 @@ subroutine iacc(ixy_inner, dt, nz, l_Tcold, params_X, params_Y, params_Z, qfield
 USE yomhook, ONLY: lhook, dr_hook
 USE parkind1, ONLY: jprb, jpim
 
+!$acc routine seq
 implicit none
 
 ! Subroutine arguments
@@ -54,14 +55,14 @@ type(hydro_params), intent(in), optional :: params_snow
                                               !< (params_Z) or snow.
 real(wp), intent(in), target :: qfields(:,:)
 real(wp), intent(in) :: cffields(:,:)
-type(process_rate), intent(inout), target :: procs(:,:)
+real(wp), intent(inout), target :: procs(:,:,:)
 
     ! aerosol fields
 type(aerosol_active), intent(in) :: aeroact(:)
 type(aerosol_active), intent(in) :: dustliq(:)
 
     ! optional aerosol fields to be processed
-type(process_rate), intent(inout), target :: aerosol_procs(:,:)
+real(wp), intent(inout), target :: aerosol_procs(:,:,:)
 
 logical, intent(in) :: l_sigevap(:) ! logical to determine significant evaporation
 
@@ -194,10 +195,14 @@ do k = 1, nz
               Zi_2m = params_snow%i_2m
             endif
           else
+#ifdef _OPENACC
+            call mphys_flag_error(incorrect_opt, 110)  ! GPU port: no I/O on the device
+#else
             write(std_msg, '(A)') 'Resultant of iacc, praci is snow but snow_params '//&
                          'opt arg not passed'
             call throw_mphys_error(incorrect_opt, ModuleName//':'//RoutineName, &
                           std_msg)
+#endif
           endif
         endif
       endif
@@ -221,9 +226,13 @@ do k = 1, nz
                Zi_2m = params_snow%i_2m
             endif
           else
+#ifdef _OPENACC
+            call mphys_flag_error(incorrect_opt, 111)  ! GPU port: no I/O on the device
+#else
             write(std_msg, '(A)') 'Resultant of iacc, pracr is snow but snow_params '//&
                                   'opt arg not passed'
             call throw_mphys_error(incorrect_opt, ModuleName//':'//RoutineName, std_msg)
+#endif
           endif
         endif
       endif
@@ -294,9 +303,9 @@ do k = 1, nz
 
       if (params_X%l_2m) number_X=qfields(k, params_X%i_2m)  / cf_X
 
-      n0_X=dist_n0(k,params_X%id)
-      mu_X=dist_mu(k,params_X%id)
-      lam_X=dist_lambda(k,params_X%id)
+      n0_X=dist_n0(k,params_X%id, ixy_inner)
+      mu_X=dist_mu(k,params_X%id, ixy_inner)
+      lam_X=dist_lambda(k,params_X%id, ixy_inner)
 
       if (l_slow) then  ! collected species is approximated to have zero fallspeed
         !if (l_gamma_online) then
@@ -334,9 +343,9 @@ do k = 1, nz
           number_Y=qfields(k, params_Y%i_2m) / cf_Y
         end if
 
-        n0_Y=dist_n0(k,params_Y%id)
-        mu_Y=dist_mu(k,params_Y%id)
-        lam_Y=dist_lambda(k,params_Y%id)
+        n0_Y=dist_n0(k,params_Y%id, ixy_inner)
+        mu_Y=dist_mu(k,params_Y%id, ixy_inner)
+        lam_Y=dist_lambda(k,params_Y%id, ixy_inner)
 
         !if (l_gamma_online) then
         dmass_Y=-Eff*binary_collection(n0_X, lam_X, mu_X, n0_Y, lam_Y, mu_Y,&
@@ -411,20 +420,20 @@ do k = 1, nz
         if (params_Z%l_2m) dnumber_Z = dnumber_Z * overlap_cf
       endif
 
-      procs(params_Y%i_1m, iproc%id)%column_data(k)=dmass_Y
+      procs(k, params_Y%i_1m, iproc%id)=dmass_Y
       if (params_Y%l_2m) then
-        procs(params_Y%i_2m, iproc%id)%column_data(k)=dnumber_Y 
+        procs(k, params_Y%i_2m, iproc%id)=dnumber_Y 
       end if
 
-      procs(params_X%i_1m, iproc%id)%column_data(k)=dmass_X  
+      procs(k, params_X%i_1m, iproc%id)=dmass_X  
       if (params_X%l_2m) then
-        procs(params_X%i_2m, iproc%id)%column_data(k)=dnumber_X  
+        procs(k, params_X%i_2m, iproc%id)=dnumber_X  
       end if
 
       if (l_alternate_Z) then
-        procs(Zi_1m, iproc%id)%column_data(k)=dmass_Z
+        procs(k, Zi_1m, iproc%id)=dmass_Z
         if (l_Zi_2m) then
-          procs(Zi_2m, iproc%id)%column_data(k)=dnumber_Z
+          procs(k, Zi_2m, iproc%id)=dnumber_Z
         end if
       end if
 
@@ -458,10 +467,10 @@ do k = 1, nz
           dmad=min(dmad,dustliq(k)%mact2/dt)
         end if
 
-        aerosol_procs(i_am8, iaproc%id)%column_data(k)=dmac
-        aerosol_procs(i_am4, iaproc%id)%column_data(k)=-dmac
-        aerosol_procs(i_am7, iaproc%id)%column_data(k)=dmad
-        aerosol_procs(i_am9, iaproc%id)%column_data(k)=-dmad
+        aerosol_procs(k, i_am8, iaproc%id)=dmac
+        aerosol_procs(k, i_am4, iaproc%id)=-dmac
+        aerosol_procs(k, i_am7, iaproc%id)=dmad
+        aerosol_procs(k, i_am9, iaproc%id)=-dmad
       end if
     end if
   end if

@@ -34,6 +34,11 @@ module pstep_mod
   logical :: l_tendp_pr_tot_u, l_tendp_pr_tot_v, l_tendp_pr_tot_w, l_tend_pr_tot_u, l_tend_pr_tot_v, l_tend_pr_tot_w
 
   public pstep_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tendp_3d_u, tendp_3d_u, l_tendp_pr_tot_u, tendp_pr_tot_u, l_tendp_3d_v, tendp_3d_v, l_tendp_pr_tot_v, &
+       tendp_pr_tot_v, l_tendp_3d_w, tendp_3d_w, l_tendp_pr_tot_w, tendp_pr_tot_w, l_tend_3d_u, tend_3d_u, &
+       l_tend_pr_tot_u, tend_pr_tot_u, l_tend_3d_v, tend_3d_v, l_tend_pr_tot_v, tend_pr_tot_v, l_tend_3d_w, tend_3d_w, &
+       l_tend_pr_tot_w, tend_pr_tot_w
 
 contains
 

@@ -35,6 +35,13 @@ contains
     type(model_state_type), intent(inout), target :: current_state
 
     call read_configuration(current_state)
+    ! A continuation run reads its state in the checkpointer component. With checkpointer_enabled=.false.
+    ! that component is not run, the checkpoint is never read, and the run would cold-start here on unset fields while
+    ! continuation_run=.true. keeps the other components from setting the initial state. To restart without writing
+    ! dumps, keep the checkpointer on and set checkpoint_internal_write=never.
+    if (current_state%continuation_run .and. .not. current_state%initialised) &
+         call log_master_log(LOG_ERROR, "Continuation run but the checkpoint was not read: checkpointer_enabled must be"//&
+         " .true. (use checkpoint_internal_write=never to write no dumps)")
     if (.not. current_state%initialised) then
       current_state%dtm=options_get_real(current_state%options_database, "dtm")
       current_state%dtm_new=current_state%dtm

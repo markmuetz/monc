@@ -49,6 +49,9 @@ module lwrad_exponential_mod
   logical :: l_tend_pr_tot_th, l_tend_pr_tot_tabs
 
   public lwrad_exponential_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_physics_mod, gpu_tendency_mod)
+  public l_tend_3d_th, tend_3d_th, l_tend_pr_tot_th, tend_pr_tot_th, l_tend_3d_tabs, tend_3d_tabs, l_tend_pr_tot_tabs, &
+       tend_pr_tot_tabs
 contains
 
   !> Provides the descriptor back to the caller and is used in component registration

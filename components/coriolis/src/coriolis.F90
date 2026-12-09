@@ -28,6 +28,9 @@ module coriolis_mod
   logical :: l_tend_pr_tot_u, l_tend_pr_tot_v
 
   public coriolis_get_descriptor, fcoriol, geostrophic_wind_x, geostrophic_wind_y ! module data read by gpu_dyn
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_u, tend_3d_u, l_tend_pr_tot_u, tend_pr_tot_u, l_tend_3d_v, tend_3d_v, l_tend_pr_tot_v, &
+       tend_pr_tot_v
 
   contains
 

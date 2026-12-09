@@ -31,6 +31,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -40,7 +41,7 @@ contains
     logical, intent(in) :: l_Tcold(:) 
     real(wp), intent(in), target :: qfields(:,:)
     real(wp), intent(in) :: cffields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! aerosol fields
     type(aerosol_phys), intent(in) :: dustphys(:)
@@ -48,7 +49,7 @@ contains
     type(aerosol_active), intent(in) :: dustliq(:)
 
     ! optional aerosol fields to be processed
-    type(process_rate), intent(inout), optional, target :: aerosol_procs(:,:)
+    real(wp), intent(inout), optional, target :: aerosol_procs(:,:,:)
 
 
     ! Local variables
@@ -370,15 +371,15 @@ contains
              
              if (dnumber > ni_tidy) then
                 dmass=cloud_mass*dnumber/cloud_number
-                procs(i_qi, i_inuc%id)%column_data(k)=dmass
+                procs(k, i_qi, i_inuc%id)=dmass
                 
                 if (l_2mi) then
-                   procs(i_ni, i_inuc%id)%column_data(k)=dnumber
+                   procs(k, i_ni, i_inuc%id)=dnumber
                 end if
                 if (cloud_params%l_2m) then
-                   procs(i_nl, i_inuc%id)%column_data(k)=-dnumber
+                   procs(k, i_nl, i_inuc%id)=-dnumber
                 end if
-                procs(i_ql, i_inuc%id)%column_data(k)=-dmass
+                procs(k, i_ql, i_inuc%id)=-dmass
                 
                 if (l_process) then
                    
@@ -393,17 +394,17 @@ contains
                    dmadl=dN_imm*dustliq(k)%mact1_mean*dustliq(k)%nratio1
                    dmadl=min(dmadl,dustliq(k)%mact1/dt)
                    
-                   aerosol_procs(i_am8, i_dnuc%id)%column_data(k)=dmac
-                   aerosol_procs(i_am4, i_dnuc%id)%column_data(k)=-dmac
-                   aerosol_procs(i_am9, i_dnuc%id)%column_data(k)=-dmadl
+                   aerosol_procs(k, i_am8, i_dnuc%id)=dmac
+                   aerosol_procs(k, i_am4, i_dnuc%id)=-dmac
+                   aerosol_procs(k, i_am9, i_dnuc%id)=-dmadl
                    
-                   aerosol_procs(i_am7, i_dnuc%id)%column_data(k)=dmad+dmadl
-                   aerosol_procs(i_am6, i_dnuc%id)%column_data(k)=-dmad    ! <WARNING: using coarse mode
-                   aerosol_procs(i_an6, i_dnuc%id)%column_data(k)=-dN_contact ! <WARNING: using coarse mode
+                   aerosol_procs(k, i_am7, i_dnuc%id)=dmad+dmadl
+                   aerosol_procs(k, i_am6, i_dnuc%id)=-dmad    ! <WARNING: using coarse mode
+                   aerosol_procs(k, i_an6, i_dnuc%id)=-dN_contact ! <WARNING: using coarse mode
                    
                    if (l_passivenumbers_ice) then
                       ! we retain information on what'd been nucleated
-                      aerosol_procs(i_an12, i_dnuc%id)%column_data(k)=dN_contact
+                      aerosol_procs(k, i_an12, i_dnuc%id)=dN_contact
                    end if
                 end if
              end if

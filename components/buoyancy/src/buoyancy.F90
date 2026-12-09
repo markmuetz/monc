@@ -30,6 +30,8 @@ implicit none
   logical :: l_tend_pr_tot_w
 
   public buoyancy_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_w, tend_3d_w, l_tend_pr_tot_w, tend_pr_tot_w
 
 contains
 

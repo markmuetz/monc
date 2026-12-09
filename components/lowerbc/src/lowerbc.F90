@@ -39,7 +39,8 @@ module lowerbc_mod
   public mostbc
   ! read by gpu_dyn
   public iqv, viscous_courant_coefficient, max_diff_or_visc, register_async_wrapping_recv_requests, &
-       complete_async_wrapping
+       complete_async_wrapping, CONVERGENCE_SUCCESS, CONVERGENCE_RICHARDSON_TOO_LARGE, CONVERGENCE_FAILURE, smth, &
+       tolm, tolt, tstrcona, tstrconb, x4con, xx0con, y2con, yy0con, eecon, rhmbc, ddbc, ddbc_x4, r2ddbc, rcmbc
 contains
 
   !> Descriptor of this component for registration

@@ -61,6 +61,9 @@ module forcing_mod
        dtheta_subs_profile_diag(:), dq_subs_profile_diag(:,:)
 
   real(kind=DEFAULT_PRECISION) :: forcing_timescale_theta ! Timescale for forcing of theta
+  ! GPU port: relaxation of the horizontal-mean theta to theta_init at zn >= theta_relax_upper_z
+  logical :: l_theta_relax_upper=.false.
+  real(kind=DEFAULT_PRECISION) :: theta_relax_upper_z, theta_relax_upper_timescale, theta_relax_upper_gpu_scale=1.0
   real(kind=DEFAULT_PRECISION) :: forcing_timescale_q     ! Timescale for forcing of q
   real(kind=DEFAULT_PRECISION) :: forcing_timescale_u     ! Timescale for forcing of u
   real(kind=DEFAULT_PRECISION) :: forcing_timescale_v     ! Timescale for forcing of v
@@ -125,10 +128,22 @@ module forcing_mod
                                                           ! be converted to theta (potential temerature).
 
   public forcing_get_descriptor
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_u, tend_3d_u, l_tend_pr_tot_u, tend_pr_tot_u, l_tend_3d_v, tend_3d_v, l_tend_pr_tot_v, &
+       tend_pr_tot_v, l_tend_3d_th, tend_3d_th, l_tend_pr_tot_th, tend_pr_tot_th, l_tend_3d_qv, tend_3d_qv, &
+       l_tend_pr_tot_qv, tend_pr_tot_qv, l_tend_3d_ql, tend_3d_ql, l_tend_pr_tot_ql, tend_pr_tot_ql, &
+       l_tend_3d_qi, tend_3d_qi, l_tend_pr_tot_qi, tend_pr_tot_qi, l_tend_3d_qr, tend_3d_qr, &
+       l_tend_pr_tot_qr, tend_pr_tot_qr, l_tend_3d_qs, tend_3d_qs, l_tend_pr_tot_qs, tend_pr_tot_qs, &
+       l_tend_3d_qg, tend_3d_qg, l_tend_pr_tot_qg, tend_pr_tot_qg, l_tend_3d_tabs, tend_3d_tabs, &
+       l_tend_pr_tot_tabs, tend_pr_tot_tabs
   ! read by gpu_dyn
   public TENDENCY, l_subs_pl_theta, l_subs_pl_q, l_subs_local_theta, l_subs_local_q, l_constant_forcing_theta, &
        l_constant_forcing_q, l_constant_forcing_u, l_constant_forcing_v, constant_forcing_type_theta, &
-       constant_forcing_type_q, use_time_varying_subsidence, use_time_varying_theta, use_time_varying_q
+       constant_forcing_type_q, use_time_varying_subsidence, use_time_varying_theta, use_time_varying_q, &
+       RELAXATION, constant_forcing_type_u, constant_forcing_type_v, forcing_timescale_u, forcing_timescale_v, &
+       du_profile_diag, dv_profile_diag, dtheta_profile_diag, dq_profile_diag, du_subs_profile_diag, &
+       dv_subs_profile_diag, dtheta_subs_profile_diag, dq_subs_profile_diag, l_theta_relax_upper, &
+       theta_relax_upper_z, theta_relax_upper_timescale, theta_relax_upper_gpu_scale
 
 contains
 
@@ -608,6 +623,12 @@ contains
       current_state%global_grid%configuration%vertical%theta_force(:)=0.0_DEFAULT_PRECISION
       constant_forcing_type_theta=options_get_integer(current_state%options_database, "constant_forcing_type_theta")
       forcing_timescale_theta=options_get_real(current_state%options_database, "forcing_timescale_theta")
+      l_theta_relax_upper=options_get_logical(current_state%options_database, "l_theta_relax_upper")
+      theta_relax_upper_z=options_get_real(current_state%options_database, "theta_relax_upper_z")
+      theta_relax_upper_timescale=options_get_real(current_state%options_database, "theta_relax_upper_timescale")
+      theta_relax_upper_gpu_scale=options_get_real(current_state%options_database, "theta_relax_upper_gpu_scale")
+      if (l_theta_relax_upper .and. .not. allocated(current_state%global_grid%configuration%vertical%olzthbar)) &
+           call log_master_log(LOG_ERROR, "l_theta_relax_upper needs mean_profiles (olzthbar)")
       l_constant_forcing_theta_height=options_get_logical(current_state%options_database, "l_constant_forcing_theta_height")
       if (options_has_key(current_state%options_database, "l_constant_forcing_theta_z2pressure")) then
         call log_master_log(LOG_ERROR, "The option l_constant_forcing_theta_z2pressure is deprecated. "// &
@@ -1190,6 +1211,14 @@ contains
     else !  constant_forcing_type_theta==(TENDENCY or INCREMENT)
       dtheta_profile(:)=dtm_scale * current_state%global_grid%configuration%vertical%theta_force(:)
    end if
+    if (l_theta_relax_upper) then   ! GPU port
+      associate(vc => current_state%global_grid%configuration%vertical)
+        do k=1, size(dtheta_profile)
+          if (vc%zn(k) >= theta_relax_upper_z) dtheta_profile(k)=dtheta_profile(k) + &
+               (vc%theta_init(k)-vc%thref(k)-vc%olzthbar(k))/theta_relax_upper_timescale
+        end do
+      end associate
+    end if
 
 
     dtheta_profile_diag=dtheta_profile_diag+(dtheta_profile)

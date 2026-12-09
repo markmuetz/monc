@@ -137,6 +137,9 @@ contains
     do n=1, current_state%number_q_fields
       call put3(ncid, "q_"//trim(conv_to_string(n)), current_state%q(n)%data)
     end do
+    do n=1, current_state%n_tracers
+      call put3(ncid, "tracer_"//trim(conv_to_string(n)), current_state%tracer(n)%data)
+    end do
     if (full) then
       call put3(ncid, "zu", current_state%zu%data)
       call put3(ncid, "zv", current_state%zv%data)

@@ -28,6 +28,7 @@ use variable_precision, only: wp, iwp, defp
 
 USE yomhook, ONLY: lhook, dr_hook
 USE parkind1, ONLY: jprb, jpim
+!$acc routine seq
 IMPLICIT NONE
 
 ! Description:

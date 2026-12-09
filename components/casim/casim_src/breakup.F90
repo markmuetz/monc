@@ -21,19 +21,21 @@ contains
   !< NB: Aerosol mass is not modified by this process
   !
   !< OPTIMISATION POSSIBILITIES: strip out shape parameters
-  subroutine ice_breakup(nz, l_Tcold, params, qfields, procs)
+  subroutine ice_breakup(ixy_inner, nz, l_Tcold, params, qfields, procs)
 
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
+    integer, intent(in) :: ixy_inner  ! GPU port: column slot of the distribution workspaces
     integer, intent(in) :: nz
     logical, intent(in) :: l_Tcold(:)
     type(hydro_params), intent(in) :: params
     real(wp), intent(in), target :: qfields(:,:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! Local variables
     type(process_name) :: iproc ! processes selected depending on which species we're modifying
@@ -67,13 +69,13 @@ contains
 
           if (mass > thresh_small(params%i_1m) .and. params%l_2m) then ! if no existing ice, we don't bother
              num=qfields(k, params%i_2m)
-             mu=dist_mu(k,params%id)
-             lam=dist_lambda(k,params%id)
+             mu=dist_mu(k,params%id, ixy_inner)
+             lam=dist_lambda(k,params%id, ixy_inner)
              Dm=(1.0 + params%d_x + mu)/lam
              
              if (Dm > DSbrk) then ! Mean size exceeds threshold
                 dnumber=(Dm/DSbrk - 1.0)**params%d_x * num / tau_sbrk
-                procs(params%i_2m, iproc%id)%column_data(k)=dnumber
+                procs(k, params%i_2m, iproc%id)=dnumber
              end if
           end if
        end if

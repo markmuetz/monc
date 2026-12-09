@@ -308,6 +308,7 @@ l_lem_dissipation_rate = .true.
 
 # Random noise setup
 l_rand_bit_reproducible=.true.
+l_rand_on_restart=.false.   # GPU port: also add the random noise on a continuation run (ensembles from one checkpoint)
 l_rand_pl_theta=.false.
 l_rand_pl_q=.false.
 l_rand_pl_w=.false.
@@ -340,6 +341,12 @@ forcing_timescale_v=3600.
 relax_to_initial_u_profile=.false.
 relax_to_initial_v_profile=.false.
 relax_to_initial_theta_profile=.false.
+# GPU port: relax the horizontal-mean theta to the initial profile at and above theta_relax_upper_z [m], on top of
+# the constant theta forcing (needs l_constant_forcing_theta and mean_profiles)
+l_theta_relax_upper=.false.
+theta_relax_upper_z=12500.
+theta_relax_upper_timescale=86400.
+theta_relax_upper_gpu_scale=1.   # deliberate-fault twin checks only: the GPU path uses timescale*scale
 
 convert_input_theta_from_temperature=.false.
 

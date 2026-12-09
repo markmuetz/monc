@@ -1,5 +1,5 @@
 module lookup
-  use mphys_die, only: throw_mphys_error, bad_values, std_msg
+  use mphys_die, only: mphys_flag_error, throw_mphys_error, bad_values, std_msg
   use variable_precision, only: wp
   use mphys_switches, only: max_mu, l_kfsm
 ! use mphys_switches, only: l_passive3m
@@ -140,6 +140,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='GET_SLOPE_GENERIC'
@@ -189,8 +190,12 @@ contains
       call get_lam_n0(m1, params, lam, n0)
     end if
     if (lam <= 0) then
+#ifdef _OPENACC
+      call mphys_flag_error(bad_values, 104)  ! GPU port: no I/O on the device
+#else
       write(std_msg, *) 'ERROR in lookup', params%id, params%i_2m, m1, num, lam
       call throw_mphys_error(bad_values, ModuleName//':'//RoutineName, std_msg)
+#endif
     end if
 
     IF (lhook) CALL dr_hook(ModuleName//':'//RoutineName,zhook_out,zhook_handle)
@@ -203,6 +208,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='GET_SLOPE_GENERIC_KF'
@@ -299,11 +305,11 @@ contains
           if (m_s(1) < ms*params%a_x/a_i) then
             j1=j2
             ms=m_s(1)
-            a_s(k)=a_i
-            b_s(k)=b_i
+            a_s(k, ixy_inner)=a_i
+            b_s(k, ixy_inner)=b_i
           else
-            a_s(k) = params%a_x
-            b_s(k) = params%b_x
+            a_s(k, ixy_inner) = params%a_x
+            b_s(k, ixy_inner) = params%b_x
           end if ! m_s(1)
 
           ! lams(1) is the slope, while lams(2) is n0
@@ -314,8 +320,12 @@ contains
       end if ! l_kfsm
 
     if (lam <= 0) then
+#ifdef _OPENACC
+      call mphys_flag_error(bad_values, 105)  ! GPU port: no I/O on the device
+#else
       write(std_msg, *) 'ERROR in lookup', params%id, params%i_2m, m1, num, lam, n0, qcf(1)
       call throw_mphys_error(bad_values, ModuleName//':'//RoutineName, std_msg)
+#endif
     end if
 
     IF (lhook) CALL dr_hook(ModuleName//':'//RoutineName,zhook_out,zhook_handle)
@@ -390,6 +400,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='GET_LAM_N0_3M'
@@ -437,6 +448,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='GET_LAM_N0_2M'
@@ -486,6 +498,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='GET_LAM_N0_1M'
@@ -522,6 +535,7 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     character(len=*), parameter :: RoutineName='GET_LAM_N0_1M_KF'

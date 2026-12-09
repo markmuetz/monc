@@ -97,9 +97,9 @@ contains
 
     call find_melting_level(nz, dz_in, t, k_ml, z_ml, ierr)
     if (ierr /= 0) return
-    mu_g=dist_mu(k_ml,graupel_params%id)
-    lam=dist_lambda(k_ml, graupel_params%id)
-    N_t=dist_n0(k_ml, graupel_params%id)
+    mu_g=dist_mu(k_ml,graupel_params%id, ixy_inner)
+    lam=dist_lambda(k_ml, graupel_params%id, ixy_inner)
+    N_t=dist_n0(k_ml, graupel_params%id, ixy_inner)
 
     do nn=1,nh
       haild(nn)=(haildedge(nn+1)+haildedge(nn))/2.0  !initial diameters

@@ -46,6 +46,12 @@ module stepfields_mod
   integer :: iqv=0, iql=0, iqr=0, iqi=0, iqs=0, iqg=0
 
   public stepfields_get_descriptor, cfl_is_enabled, l_nonconservative_positive_q ! read by gpu_dyn
+  ! tendency diagnostics, filled by gpu_dyn on the GPU path (gpu_tendency_mod)
+  public l_tend_3d_th, tend_3d_th, l_tend_pr_tot_th, tend_pr_tot_th, l_tend_3d_qv, tend_3d_qv, l_tend_pr_tot_qv, &
+       tend_pr_tot_qv, l_tend_3d_ql, tend_3d_ql, l_tend_pr_tot_ql, tend_pr_tot_ql, l_tend_3d_qi, tend_3d_qi, &
+       l_tend_pr_tot_qi, tend_pr_tot_qi, l_tend_3d_qr, tend_3d_qr, l_tend_pr_tot_qr, tend_pr_tot_qr, l_tend_3d_qs, &
+       tend_3d_qs, l_tend_pr_tot_qs, tend_pr_tot_qs, l_tend_3d_qg, tend_3d_qg, l_tend_pr_tot_qg, tend_pr_tot_qg, &
+       l_tend_3d_tabs, tend_3d_tabs, l_tend_pr_tot_tabs, tend_pr_tot_tabs
 
 contains
 

@@ -16,7 +16,7 @@ module adjust_deposition
   public adjust_dep
 contains
 
-  subroutine adjust_dep(nz, l_Tcold, procs)
+  subroutine adjust_dep(ixy_inner, nz, l_Tcold, procs)
     ! only grow ice which is not autoconverted to
     ! snow, c.f. Harrington et al (1995)
     ! This assumes that mu_ice==0, so the fraction becomes
@@ -25,13 +25,15 @@ contains
     USE yomhook, ONLY: lhook, dr_hook
     USE parkind1, ONLY: jprb, jpim
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
 
+    integer, intent(in) :: ixy_inner  ! GPU port: column slot of the distribution workspaces
     integer, intent(in) :: nz
     logical, intent(in) :: l_Tcold(:)
-    type(process_rate), intent(inout), target :: procs(:,:)
+    real(wp), intent(inout), target :: procs(:,:,:)
 
     ! local variables
 
@@ -53,15 +55,15 @@ contains
 
     do k = 1, nz
        if (l_Tcold(k)) then
-          if (procs(ice_params%i_1m, i_saut%id)%column_data(k) > 0) then
-             lam=dist_lambda(k,ice_params%id)
+          if (procs(k, ice_params%i_1m, i_saut%id) > 0) then
+             lam=dist_lambda(k,ice_params%id, ixy_inner)
              frac=1.0-exp(-lam*DImax)*(1.0+lam*DImax)
-             dmass=frac*procs(ice_params%i_1m, i_idep%id)%column_data(k)
+             dmass=frac*procs(k, ice_params%i_1m, i_idep%id)
 
-             procs(ice_params%i_1m, i_idep%id)%column_data(k)= &
-                  procs(ice_params%i_1m, i_idep%id)%column_data(k)-dmass
-             procs(snow_params%i_1m,i_sdep%id)%column_data(k)= &
-                  procs(snow_params%i_1m,i_sdep%id)%column_data(k)+dmass
+             procs(k, ice_params%i_1m, i_idep%id)= &
+                  procs(k, ice_params%i_1m, i_idep%id)-dmass
+             procs(k, snow_params%i_1m,i_sdep%id)= &
+                  procs(k, snow_params%i_1m,i_sdep%id)+dmass
           end if
        end if
     enddo

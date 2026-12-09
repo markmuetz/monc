@@ -1,0 +1,28 @@
+# Reference wind profiles of the forcing experiments of a PhD thesis (Ch. 4, Sect. 4.2.2, Fig. 4.3), as far
+# as the thesis TEXT states them. For MONC: mean u and v relaxed to these profiles with tau = 6 h
+# (l_constant_forcing_u/v, constant_forcing_type_u/v=1, forcing_timescale_u/v=21600, z_force_pl_u/f_force_pl_u).
+# v = 0 at all heights in every profile (Fig. 4.3 caption). Heights in m above the surface, u in m/s.
+# "GAP" = not given in the text; read it from Fig. 4.3 or from Cohen and Craig (2006) before use. Do not fill by guessing.
+#
+# What the text says:
+#   S0: no shear. W0: 0 m/s surface wind. W5: 5 m/s surface wind.
+#   S4: shear of 4 m/s per km in the lowest 1 km; the wind maximum is at 1 km; above it, mid-level shear in the
+#       reverse direction; linear (no turning with height). Identical to the Cohen and Craig (2006) profile (which has
+#       8 m/s at the surface) shifted by a constant so the surface wind is 0 (W0) or 5 m/s (W5).
+#   So S4 profile = CC06 profile - 8 (W0) or - 3 (W5) m/s at every height.
+#   Not stated: the height where the reverse shear ends, its magnitude, and the wind above that height.
+#   (Table 4.1's MLWD of 7.2 m/s over 1957-5875 m is from the END of the S4 runs, not the reference profile.)
+#
+# profile  z[m]    u[m/s]   source
+S0W0       0       0.0      text: no shear, no surface wind
+S0W0       40000   0.0      text (constant with height)
+S0W5       0       5.0      text: no shear, 5 m/s surface wind
+S0W5       40000   5.0      inferred: no shear -> constant with height
+S4W0       0       0.0      text: shifted to 0 m/s at the surface
+S4W0       1000    4.0      text: 4 m/s per km in the lowest 1 km; wind maximum at 1 km
+S4W0       GAP     GAP      reverse mid-level shear: top height and wind there not in the text (Fig. 4.3 / CC06)
+S4W0       40000   GAP      wind above the shear layer not in the text
+S4W5       0       5.0      text: shifted to 5 m/s at the surface
+S4W5       1000    9.0      text: 5 + 4 m/s per km x 1 km
+S4W5       GAP     GAP      as S4W0 + 5 m/s
+S4W5       40000   GAP      as S4W0 + 5 m/s

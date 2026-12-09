@@ -15,7 +15,7 @@ module evaporation
   use aerosol_routines, only: aerosol_phys, aerosol_chem, aerosol_active
   use ventfac, only: ventilation_1M_2M, ventilation_3M
   use which_mode_to_use, only : which_mode
-  use mphys_die, only: throw_mphys_error, incorrect_opt, std_msg
+  use mphys_die, only: mphys_flag_error, throw_mphys_error, incorrect_opt, std_msg
   
   implicit none
 
@@ -33,6 +33,7 @@ contains
 
     USE mphys_switches,       ONLY: i_cfr
 
+    !$acc routine seq
     implicit none
 
     ! Subroutine arguments
@@ -43,8 +44,8 @@ contains
     type(aerosol_phys), intent(in) :: aerophys(:)
     type(aerosol_chem), intent(in) :: aerochem(:)
     type(aerosol_active), intent(in) :: aeroact(:), dustliq(:)
-    type(process_rate), intent(inout) :: procs(:,:)
-    type(process_rate), intent(inout) :: aerosol_procs(:,:)
+    real(wp), intent(inout) :: procs(:,:,:)
+    real(wp), intent(inout) :: aerosol_procs(:,:,:)
     logical, intent(out) :: l_sigevap(:) ! Determines if there is significant evaporation
     real(wp), intent(in) :: cffields(:,:)
 
@@ -96,9 +97,9 @@ contains
           l_rain_test=.false.
           if (l_2mr) l_rain_test=rain_number>0
           if (rain_mass > qr_small .and. (.not. l_2mr .or. l_rain_test)) then
-             n0=dist_n0(k,rain_params%id)
-             mu=dist_mu(k,rain_params%id)
-             lam=dist_lambda(k,rain_params%id)
+             n0=dist_n0(k,rain_params%id, ixy_inner)
+             mu=dist_mu(k,rain_params%id, ixy_inner)
+             lam=dist_lambda(k,rain_params%id, ixy_inner)
              cf=cffields(k,i_cfr)
 
              if (l_gamma_online) then 
@@ -131,13 +132,13 @@ contains
              end if
           end if
 
-          procs(i_qr, i_prevp%id)%column_data(k)=-dmass
-          procs(i_qv, i_prevp%id)%column_data(k)=dmass
+          procs(k, i_qr, i_prevp%id)=-dmass
+          procs(k, i_qv, i_prevp%id)=dmass
 
           if (dmass*dt/rain_mass > .8) l_sigevap(k)=.true.
 
           if (l_2mr) then
-             procs(i_nr, i_prevp%id)%column_data(k)=-dnumber
+             procs(k, i_nr, i_prevp%id)=-dnumber
           end if
           ! if (l_3mr) then
           !    procs(i_m3r, i_prevp%id)%column_data(k)=-dm3
@@ -151,18 +152,18 @@ contains
              dmac=dnumber*aeroact(k)%nratio2*aeroact(k)%mact2_mean
              dmac=min(dmac,max(aeroact(k)%mact2,0.0_wp)/dt)
              if (l_separate_rain) then
-                aerosol_procs(i_am5, i_arevp%id)%column_data(k)=-dmac
+                aerosol_procs(k, i_am5, i_arevp%id)=-dmac
              else
-                aerosol_procs(i_am4, i_arevp%id)%column_data(k)=-dmac
+                aerosol_procs(k, i_am4, i_arevp%id)=-dmac
              end if
              if (l_passivenumbers) then
                 dnumber_a=-dnumber*aeroact(k)%nratio2
-                aerosol_procs(i_an11, i_arevp%id)%column_data(k)=dnumber_a
+                aerosol_procs(k, i_an11, i_arevp%id)=dnumber_a
              end if
 
              if (l_passivenumbers_ice) then
                 dnumber_d=-dnumber*dustliq(k)%nratio2
-                aerosol_procs(i_an12, i_arevp%id)%column_data(k)=dnumber_d
+                aerosol_procs(k, i_an12, i_arevp%id)=dnumber_d
              end if
 
              ! Return aerosol
@@ -182,8 +183,12 @@ contains
                        dnac1=0.0
                        dnac2=dnumber_a
                   else
+#ifdef _OPENACC
+                       call mphys_flag_error(incorrect_opt, 103)  ! GPU port: no I/O on the device
+#else
                        write(std_msg, '(A)') "incorrect iopt_which_mode option selected"
                        call throw_mphys_error(incorrect_opt,ModuleName, std_msg)
+#endif
                   endif
                 else
                   dnumber_a=dnumber*aeroact(k)%nratio2
@@ -197,19 +202,19 @@ contains
                      dmac1, dmac2, dnac1, dnac2)
                 end if !end of bypass whichmode
                 
-                aerosol_procs(i_am2, i_arevp%id)%column_data(k)=dmac1
-                aerosol_procs(i_an2, i_arevp%id)%column_data(k)=dnac1
-                aerosol_procs(i_am3, i_arevp%id)%column_data(k)=dmac2
-                aerosol_procs(i_an3, i_arevp%id)%column_data(k)=dnac2
+                aerosol_procs(k, i_am2, i_arevp%id)=dmac1
+                aerosol_procs(k, i_an2, i_arevp%id)=dnac1
+                aerosol_procs(k, i_am3, i_arevp%id)=dmac2
+                aerosol_procs(k, i_an3, i_arevp%id)=dnac2
              else
                 if (aero_index%i_accum >0) then
-                   aerosol_procs(i_am2, i_arevp%id)%column_data(k) = dmac
-                   aerosol_procs(i_an2, i_arevp%id)%column_data(k) = dnumber *             &
+                   aerosol_procs(k, i_am2, i_arevp%id) = dmac
+                   aerosol_procs(k, i_an2, i_arevp%id) = dnumber *             &
                         aeroact(k)%nratio2
                 end if
                 if (aero_index%i_coarse >0) then
-                   aerosol_procs(i_am3, i_arevp%id)%column_data(k) = dmac
-                   aerosol_procs(i_an3, i_arevp%id)%column_data(k) = dnumber *             &
+                   aerosol_procs(k, i_am3, i_arevp%id) = dmac
+                   aerosol_procs(k, i_an3, i_arevp%id) = dnumber *             &
                         aeroact(k)%nratio2
                 end if
              end if
@@ -217,9 +222,9 @@ contains
              dmacd=dnumber*dustliq(k)%nratio2*dustliq(k)%mact2_mean
              dmacd=min(dmacd,max(dustliq(k)%mact2,0.0_wp)/dt)
              if (.not. l_warm .and. dmacd /=0.0) then
-                aerosol_procs(i_am9, i_arevp%id)%column_data(k)=-dmacd
-                aerosol_procs(i_am6, i_arevp%id)%column_data(k)=dmacd
-                aerosol_procs(i_an6, i_arevp%id)%column_data(k)=dnumber*dustliq(k)%nratio2
+                aerosol_procs(k, i_am9, i_arevp%id)=-dmacd
+                aerosol_procs(k, i_am6, i_arevp%id)=dmacd
+                aerosol_procs(k, i_an6, i_arevp%id)=dnumber*dustliq(k)%nratio2
              end if
 
           end if
