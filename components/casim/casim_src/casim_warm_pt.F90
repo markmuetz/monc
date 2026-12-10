@@ -6,7 +6,7 @@
 !! GPU_PORT.md (CASIM point kernels).
 !!
 !! Host-neutral: plain arrays in (CASIM levels, columns, CASIM species slots i_qv..i_nr), tendencies (per second)
-!! and surface rates out, errors through mphys_flag_error (sites 90, 101, 102, 104, 106) as the column path.
+!! and surface rates out, errors through mphys_flag_error (sites 90, 91, 101, 102, 104, 106) as the column path.
 !! Configuration read (never written by the kernels): mphys_switches (i_* indices, l_2mc, l_2mr, l_kk00,
 !! l_preventsmall, l_inhom_revp, l_abelshipway, l_sed_icecloud_as_1m, l_sed_rain_1m, l_limit_psd, l_adjust_D0,
 !! l_pos5, l_pos6, l_tidy_conserve_E/q, l_tidy_negonly, l_sed, max_step_length, max_sed_length, i_qstart, i_nstart,
@@ -16,24 +16,57 @@
 !! %on), and this module's own process switches (pt_sw, set by casim_warm_pt_init from pswitch).
 module casim_warm_pt
   use variable_precision, only: wp
-  use mphys_die, only: mphys_flag_error, bad_values
-  use mphys_parameters, only: hydro_params, cloud_params, rain_params, c_r, d_r, vent_1, vent_2
-  use mphys_constants, only: Lv, cp, Rv, ka, Dv, rho0, visair, rhow, fixed_cloud_number
-  use special, only: pi
+  use variable_precision, only: iwp
+  use mphys_die, only: mphys_flag_error, bad_values, incorrect_opt
+  use mphys_parameters, only: hydro_params, cloud_params, rain_params, c_r, d_r, vent_1, vent_2, ice_params, &
+       snow_params, graupel_params, DImax, tau_saut, DI2S, T_hom_freeze, DR_melt, DSbrk, tau_sbrk, ZERO_REAL_WP, &
+       dN_hallet_mossop, M0_hallet_mossop
+  use mphys_constants, only: Lv, cp, Rv, ka, Dv, rho0, visair, rhow, fixed_cloud_number, Ls, Lf, Cwater, Cice, &
+       fixed_ice_number, g, Rd
+  use special, only: pi, GammaFunc
   use mphys_switches, only: i_qv, i_th, i_ql, i_qr, i_nl, i_nr, i_qstart, i_nstart, i_m3start, ntotalq, &
        l_2mc, l_2mr, l_kk00, l_preventsmall, l_inhom_revp, l_abelshipway, l_sed_icecloud_as_1m, l_sed_rain_1m, &
        l_limit_psd, l_adjust_D0, l_pos5, l_pos6, l_tidy_conserve_E, l_tidy_conserve_q, l_tidy_negonly, l_sed, &
-       max_step_length, max_sed_length, pswitch
-  use thresholds, only: ql_small, qr_small, nl_small, nr_small, ql_tidy, qr_tidy, ss_small, thresh_tidy, thresh_small
-  use process_routines, only: i_praut, i_pracw, i_prevp
+       max_step_length, max_sed_length, pswitch, i_qi, i_qs, i_qg, i_ni, i_ns, i_ng, l_2mi, l_2ms, l_2mg, l_warm, &
+       iopt_act, iopt_inuc, l_nudge_to_cooper, mpof, l_g, l_sg, l_raci_g, l_srg, l_sed_snow_1m, l_sed_graupel_1m, &
+       l_idep, l_isub, l_pos1, l_pos2, l_pos3, l_pos4, l_prf_cfrac, l_harrington, l_onlycollect, &
+       l_reisner_graupel_embryo, l_no_pgacs_in_sumprocs, l_kfsm, l_gamma_online
+  use thresholds, only: ql_small, qr_small, nl_small, nr_small, ql_tidy, qr_tidy, ss_small, thresh_tidy, thresh_small, &
+       ni_tidy, thresh_sig
+  use process_routines, only: i_praut, i_pracw, i_prevp, i_pracr, i_cond, i_inuc, i_idep, i_iacw, i_saut, i_sdep, &
+       i_sacw, i_gdep, i_saci, i_raci, i_sacr, i_gacr, i_gacw, i_gaci, i_gacs, i_sagg, i_sbrk, i_gshd, i_ihal, i_smlt, &
+       i_gmlt, i_homr, i_homc, i_ssub, i_gsub, i_isub, i_imlt, i_iics, i_idps
+  use sweepout_rate, only: sweepout, binary_collection
+  use gauss_casim_micro, only: gaussfunclookup
   use lookup, only: get_slope_generic
-  use qsat_funs, only: qsaturation, dqwsatdt
+  use qsat_funs, only: qsaturation, qisaturation, dqwsatdt
   implicit none
   private
 
-  integer, parameter :: NQW=6          ! warm CASIM species slots (i_qv .. i_nr are a permutation of 1..6)
+  integer, parameter :: NQW=6          ! warm CASIM species slots (qv th ql qr nl nr)
+  integer, parameter :: NQMAX=12       ! per-thread q arrays: nq = NQW + nice (option 22222: 6 ice slots)
+  integer :: pt_nq=0                   ! run-time nq (= ntotalq), set at init; the step runs the compiled copy with CASIM_PT_NQ = pt_nq
+  !$acc declare create(pt_nq)
   integer, parameter :: P_AUT=1, P_ACW=2, P_ACR=3, P_EVP=4   ! gpl_18 order
-  integer, parameter, public :: CASIM_PT_NCNT=20
+  integer, parameter, public :: CASIM_PT_NCNT=56
+  ! ice: slots of (q slot, process id) pairs written by the point routines, process lists (gpl_*) of
+  ! ensure_saturated / ensure_positive / sum_procs: 1 gpl_1, 2 gpl_2, 3 gpl_3, 4 gpl_5, 5 gpl_6, 6 gpl_8, 7 gpl_9,
+  ! 8 gpl_11, 9 gpl_12, 10 gpl_18, 11 gpl_19, 12 gpl_21
+  integer, parameter :: NPID=80, NPL=12, NPLM=22
+  logical :: pt_ice=.false.
+  integer :: pt_nslot=0, pt_nd=6
+  integer, public :: pt_ndg=8   ! dg slots: 8 warm, 28 ice (col_dg 9-28 = gdg_ice)
+  integer :: pslot(NQMAX, 0:NPID)=0, pl_id(NPLM, NPL)=0, pl_n(NPL)=0
+  logical :: pl_on(NPLM, NPL)=.false.
+  logical :: sw_pinuc=.false., sw_psaut=.false., sw_piacw=.false., sw_psacw=.false., sw_psaci=.false., &
+       sw_praci=.false., sw_psacr=.false., sw_pgacw=.false., sw_pgacr=.false., sw_pgaci=.false., sw_pgacs=.false., &
+       sw_psagg=.false., sw_psbrk=.false., sw_pihal=.false., sw_phomr=.false., sw_phomc=.false., sw_pidep=.false., &
+       sw_psdep=.false., sw_pgdep=.false., sw_psmlt=.false., sw_pgmlt=.false., sw_pimlt=.false., sw_psedi=.false., &
+       sw_pseds=.false., sw_psedg=.false.
+  !$acc declare create(pt_ice, pt_nslot, pt_nd, pslot, pl_id, pl_n, pl_on)
+  !$acc declare create(sw_pinuc, sw_psaut, sw_piacw, sw_psacw, sw_psaci, sw_praci, sw_psacr, sw_pgacw, sw_pgacr)
+  !$acc declare create(sw_pgaci, sw_pgacs, sw_psagg, sw_psbrk, sw_pihal, sw_phomr, sw_phomc, sw_pidep, sw_psdep)
+  !$acc declare create(sw_pgdep, sw_psmlt, sw_pgmlt, sw_pimlt, sw_psedi, sw_pseds, sw_psedg)
 
   ! process switches (pswitch at init), on the device
   logical :: sw_praut=.false., sw_pracw=.false., sw_pracr=.false., sw_prevp=.false., sw_pcond=.false., &
@@ -45,7 +78,9 @@ module casim_warm_pt
   real(wp), allocatable :: ws_q(:,:,:), ws_qm(:,:,:), ws_t(:,:,:), ws_d(:,:,:), ws_f(:,:,:), ws_pe(:,:,:)
   logical, allocatable :: ws_fo(:,:,:), ws_act(:,:)
   real(wp), allocatable :: ws_pw(:,:), ws_pc(:,:)
-  !$acc declare create(ws_q, ws_qm, ws_t, ws_d, ws_f, ws_fo, ws_act, ws_pw, ws_pc, ws_pe)
+  real(wp), allocatable :: ws_pr(:,:,:)   ! ice: rates (nz, nc, 0:pt_nslot); slot 0 = sink of pairs without a slot
+  logical, allocatable :: ws_sig(:,:)      ! ice: l_sigevap of the substep
+  !$acc declare create(ws_q, ws_qm, ws_t, ws_d, ws_f, ws_fo, ws_act, ws_pw, ws_pc, ws_pe, ws_pr, ws_sig)
 
   integer :: pt_cnt(CASIM_PT_NCNT)=0   ! branch counters (-DCASIM_GPU_COUNT builds)
   !$acc declare create(pt_cnt)
@@ -57,18 +92,50 @@ module casim_warm_pt
 #else
 #define CNT(i)
 #endif
+#define PRW(iq,id) ws_pr(k, c, pslot(iq, id))
 
 contains
 
   !> Once, after CASIM's initialisation. ierr /= 0: the configuration is not covered (message in msg).
-  subroutine casim_warm_pt_init(ierr, msg)
-    integer, intent(out) :: ierr
+  !! nq out: q slots per point (NQW + nice), the third extent of the step's q_in, dq and tend.
+  subroutine casim_warm_pt_init(nq, ierr, msg)
+    integer, intent(out) :: nq, ierr
     character(len=*), intent(out) :: msg
-    ierr=0; msg=''
-    if (ntotalq /= NQW .or. max(i_qv, i_th, i_ql, i_qr, i_nl, i_nr) > NQW .or. min(i_qv, i_th, i_ql, i_qr, i_nl, &
-         i_nr) < 1 .or. i_qstart /= 1 .or. i_m3start-1 > NQW) then
-      ierr=1; msg='casim_point_kernels: warm double-moment cloud and rain only (6 q slots)'; return
+    integer :: iqs(NQMAX), iq
+    logical :: ok
+    ierr=0; msg=''; nq=ntotalq
+    if (ntotalq < NQW .or. ntotalq > NQMAX) then
+      ierr=1; msg='casim_point_kernels: q slots outside 6..12'; return
     end if
+    if (ntotalq /= NQW .and. ntotalq /= NQMAX) then
+      ierr=1; msg='casim_point_kernels: 6 (warm) or 12 (option 22222) q slots only'; return
+    end if
+    pt_ice = ntotalq == NQMAX
+    if (pt_ice) then
+      call ice_init(ierr, msg)
+      if (ierr /= 0) return
+    end if
+    pt_nd=merge(15, 6, pt_ice)
+    pt_ndg=merge(28, 8, pt_ice)
+    !$acc update device(pt_ice, pt_nd)
+    ! q slots: CASIM's own indices (22222: qv th ql qr qi qs qg nl nr ni ns ng); they must be a permutation
+    ! of 1..ntotalq, i.e. distinct and in range
+    iqs=0
+    iqs(1:6)=[i_qv, i_th, i_ql, i_qr, i_nl, i_nr]
+    if (pt_ice) iqs(7:12)=[i_qi, i_qs, i_qg, i_ni, i_ns, i_ng]
+    ok=i_qstart == 1 .and. i_m3start-1 == ntotalq
+    do iq=1, ntotalq
+      ok=ok .and. iqs(iq) >= 1 .and. iqs(iq) <= ntotalq .and. count(iqs(1:ntotalq) == iqs(iq)) == 1
+    end do
+    if (.not. ok) then
+      ierr=1; write(msg,'(A,12(1X,I0))') 'casim_point_kernels: q slots must be a permutation of 1..ntotalq:', &
+           iqs(1:ntotalq); return
+    end if
+    pt_nq=ntotalq
+    !$acc update device(pt_nq)
+    ! CASIM_PT_NQ: the compiled copy the step will run (one line per rank, at init)
+    print '(A,A,A,I0,A)', 'CASIMPT_NQ casim_point_kernels runs casim_warm_pt_step_', merge('i', 'w', pt_ice), ' (', ntotalq, &
+         ' q slots)'
     if (.not. (l_2mc .and. l_2mr .and. cloud_params%l_2m .and. rain_params%l_2m)) then
       ierr=2; msg='casim_point_kernels: needs double-moment cloud and rain'; return
     end if
@@ -80,10 +147,137 @@ contains
     end if
     sw_praut=pswitch%l_praut; sw_pracw=pswitch%l_pracw; sw_pracr=pswitch%l_pracr; sw_prevp=pswitch%l_prevp
     sw_pcond=pswitch%l_pcond; sw_psedl=pswitch%l_psedl; sw_psedr=pswitch%l_psedr; sw_tidy2=pswitch%l_tidy2
+    if (pt_ice .and. .not. sw_prevp) then
+      ierr=5; msg='casim_point_kernels: ice needs prevp (l_sigevap)'; return
+    end if
     !$acc update device(sw_praut, sw_pracw, sw_pracr, sw_prevp, sw_pcond, sw_psedl, sw_psedr, sw_tidy2)
     pt_cnt=0
     !$acc update device(pt_cnt)
   end subroutine casim_warm_pt_init
+
+  !> Ice configuration check (supported ice options), process switches, slot table and process lists
+  subroutine ice_init(ierr, msg)
+    integer, intent(out) :: ierr
+    character(len=*), intent(out) :: msg
+    ierr=0; msg=''
+    if (l_warm .or. .not. (l_2mi .and. l_2ms .and. l_2mg .and. ice_params%l_2m .and. snow_params%l_2m .and. &
+         graupel_params%l_2m) .or. ice_params%l_3m .or. snow_params%l_3m .or. graupel_params%l_3m) then
+      ierr=11; msg='casim_point_kernels: ice needs double-moment ice, snow and graupel'; return
+    end if
+    ! l_prf_cfrac (on in the cases) is accepted: MONC packs every cloud fraction as 1.0_wp, and with cf = 1 the cf
+    ! branches of inuc, iacc, wetgrowth, hallet_mossop (max(cf, cfliq_small), cf > cfliq_small) give cf = 1 exactly,
+    ! as the point routines set
+    if (iopt_act /= 0 .or. iopt_inuc /= 0 .or. l_kfsm .or. .not. l_sg .or. .not. l_g .or. &
+         l_onlycollect .or. l_reisner_graupel_embryo .or. l_harrington .or. l_gamma_online .or. &
+         l_no_pgacs_in_sumprocs) then
+      ierr=12
+      write(msg, '(A,2I3,9L2)') 'casim_point_kernels: unsupported ice options: iopt_act, iopt_inuc, cfrac, '// &
+           'kfsm, sg, g, onlycollect, graupel embryo, harrington, gamma_online, no_pgacs =', iopt_act, iopt_inuc, &
+           l_prf_cfrac, l_kfsm, l_sg, l_g, l_onlycollect, l_reisner_graupel_embryo, l_harrington, l_gamma_online, &
+           l_no_pgacs_in_sumprocs
+      return
+    end if
+    if (pswitch%l_pidps .or. pswitch%l_piics .or. pswitch%l_piagg .or. pswitch%l_pgagg) then
+      ierr=13; msg='casim_point_kernels: ice: idps, iics, iagg, gagg must be off'; return
+    end if
+    if (max(i_qi, i_qs, i_qg, i_ni, i_ns, i_ng) > NQMAX .or. min(i_qi, i_qs, i_qg, i_ni, i_ns, i_ng) < 1) then
+      ierr=14; msg='casim_point_kernels: ice slots'; return
+    end if
+    sw_pinuc=pswitch%l_pinuc; sw_psaut=pswitch%l_psaut; sw_piacw=pswitch%l_piacw; sw_psacw=pswitch%l_psacw
+    sw_psaci=pswitch%l_psaci; sw_praci=pswitch%l_praci; sw_psacr=pswitch%l_psacr; sw_pgacw=pswitch%l_pgacw
+    sw_pgacr=pswitch%l_pgacr; sw_pgaci=pswitch%l_pgaci; sw_pgacs=pswitch%l_pgacs; sw_psagg=pswitch%l_psagg
+    sw_psbrk=pswitch%l_psbrk; sw_pihal=pswitch%l_pihal; sw_phomr=pswitch%l_phomr; sw_phomc=pswitch%l_phomc
+    sw_pidep=pswitch%l_pidep; sw_psdep=pswitch%l_psdep; sw_pgdep=pswitch%l_pgdep; sw_psmlt=pswitch%l_psmlt
+    sw_pgmlt=pswitch%l_pgmlt; sw_pimlt=pswitch%l_pimlt; sw_psedi=pswitch%l_psedi; sw_pseds=pswitch%l_pseds
+    sw_psedg=pswitch%l_psedg
+    !$acc update device(sw_pinuc, sw_psaut, sw_piacw, sw_psacw, sw_psaci, sw_praci, sw_psacr, sw_pgacw, sw_pgacr)
+    !$acc update device(sw_pgaci, sw_pgacs, sw_psagg, sw_psbrk, sw_pihal, sw_phomr, sw_phomc, sw_pidep, sw_psdep)
+    !$acc update device(sw_pgdep, sw_psmlt, sw_pgmlt, sw_pimlt, sw_psedi, sw_pseds, sw_psedg)
+    ! slots: every (q slot, process) pair the point routines write
+    pslot=0; pt_nslot=0
+    call sadd(i_praut%id, [i_ql, i_qr, i_nl, i_nr])
+    call sadd(i_pracw%id, [i_ql, i_qr, i_nl, i_nr])
+    call sadd(i_pracr%id, [i_qr, i_nr])
+    call sadd(i_prevp%id, [i_qv, i_qr, i_nr])
+    call sadd(i_inuc%id, [i_ql, i_nl, i_qi, i_ni])
+    call sadd(i_saut%id, [i_qi, i_ni, i_qs, i_ns])
+    call sadd(i_iacw%id, [i_ql, i_nl, i_qi, i_ni])
+    call sadd(i_sacw%id, [i_ql, i_nl, i_qs, i_ns])
+    call sadd(i_saci%id, [i_qi, i_ni, i_qs, i_ns])
+    call sadd(i_raci%id, [i_qr, i_nr, i_qi, i_ni, i_qs, i_ns, i_qg, i_ng])
+    call sadd(i_sacr%id, [i_qr, i_nr, i_qs, i_ns, i_qg, i_ng])
+    call sadd(i_gacw%id, [i_ql, i_nl, i_qg, i_ng])
+    call sadd(i_gacr%id, [i_qr, i_nr, i_qg, i_ng])
+    call sadd(i_gaci%id, [i_qi, i_ni, i_qg, i_ng])
+    call sadd(i_gacs%id, [i_qs, i_ns, i_qg, i_ng])
+    call sadd(i_gshd%id, [i_qr, i_nr])
+    call sadd(i_sagg%id, [i_ns])
+    call sadd(i_sbrk%id, [i_ns])
+    call sadd(i_ihal%id, [i_qi, i_ni, i_qs, i_ns, i_qg, i_ng])
+    call sadd(i_homr%id, [i_qr, i_nr, i_qg, i_ng])
+    call sadd(i_homc%id, [i_ql, i_nl, i_qi, i_ni])
+    call sadd(i_idep%id, [i_qv, i_qi, i_ni])
+    call sadd(i_isub%id, [i_qv, i_qi, i_ni])
+    call sadd(i_sdep%id, [i_qv, i_qs, i_ns])
+    call sadd(i_ssub%id, [i_qv, i_qs, i_ns])
+    call sadd(i_gdep%id, [i_qv, i_qg, i_ng])
+    call sadd(i_gsub%id, [i_qv, i_qg, i_ng])
+    call sadd(i_imlt%id, [i_qi, i_ni, i_qr, i_nr])
+    call sadd(i_smlt%id, [i_qs, i_ns, i_qr, i_nr])
+    call sadd(i_gmlt%id, [i_qg, i_ng, i_qr, i_nr])
+    if (ierr /= 0) return
+    ! process lists (micro_main.F90 gpl_*)
+    pl_n=0
+    call pladd(1, [i_idep%id, i_sdep%id, i_gdep%id], [i_idep%on, i_sdep%on, i_gdep%on])
+    call pladd(2, [i_isub%id, i_ssub%id, i_gsub%id], [i_isub%on, i_ssub%on, i_gsub%on])
+    call pladd(3, [i_praut%id, i_pracw%id, i_iacw%id, i_sacw%id, i_gacw%id, i_homc%id, i_inuc%id], &
+         [i_praut%on, i_pracw%on, i_iacw%on, i_sacw%on, i_gacw%on, i_homc%on, i_inuc%on])
+    call pladd(4, [i_raci%id, i_saci%id, i_gaci%id, i_saut%id, i_isub%id, i_imlt%id], &
+         [i_raci%on, i_saci%on, i_gaci%on, i_saut%on, i_isub%on, i_imlt%on])
+    call pladd(5, [i_ihal%id, i_idps%id, i_iics%id, i_gshd%id, i_inuc%id, i_homc%id, i_iacw%id, i_idep%id], &
+         [i_ihal%on, i_idps%on, i_iics%on, i_gshd%on, i_inuc%on, i_homc%on, i_iacw%on, i_idep%on])
+    call pladd(6, [i_prevp%id, i_sacr%id, i_gacr%id, i_homr%id], [i_prevp%on, i_sacr%on, i_gacr%on, i_homr%on])
+    call pladd(7, [i_praut%id, i_pracw%id, i_raci%id, i_gshd%id, i_smlt%id, i_gmlt%id], &
+         [i_praut%on, i_pracw%on, i_raci%on, i_gshd%on, i_smlt%on, i_gmlt%on])
+    call pladd(8, [i_gacs%id, i_smlt%id, i_sacr%id, i_ssub%id], [i_gacs%on, i_smlt%on, i_sacr%on, i_ssub%on])
+    call pladd(9, [i_sdep%id, i_sacw%id, i_saut%id, i_saci%id, i_raci%id, i_gshd%id, i_ihal%id, i_iics%id], &
+         [i_sdep%on, i_sacw%on, i_saut%on, i_saci%on, i_raci%on, i_gshd%on, i_ihal%on, i_iics%on])
+    call pladd(10, [i_praut%id, i_pracw%id, i_pracr%id, i_prevp%id], [i_praut%on, i_pracw%on, i_pracr%on, i_prevp%on])
+    call pladd(11, [i_idep%id, i_sdep%id, i_gdep%id, i_iacw%id, i_sacr%id, i_sacw%id, i_saci%id, i_raci%id, &
+         i_gacw%id, i_gacr%id, i_gaci%id, i_gacs%id, i_ihal%id, i_iics%id, i_idps%id, i_gshd%id, i_sbrk%id, &
+         i_saut%id, i_sagg%id, i_isub%id, i_ssub%id, i_gsub%id], &
+         [i_idep%on, i_sdep%on, i_gdep%on, i_iacw%on, i_sacr%on, i_sacw%on, i_saci%on, i_raci%on, &
+         i_gacw%on, i_gacr%on, i_gaci%on, i_gacs%on, i_ihal%on, i_iics%on, i_idps%on, i_gshd%on, i_sbrk%on, &
+         i_saut%on, i_sagg%on, i_isub%on, i_ssub%on, i_gsub%on])
+    call pladd(12, [i_inuc%id, i_imlt%id, i_smlt%id, i_gmlt%id, i_homr%id, i_homc%id], &
+         [i_inuc%on, i_imlt%on, i_smlt%on, i_gmlt%on, i_homr%on, i_homc%on])
+    !$acc update device(pslot, pt_nslot, pl_id, pl_n, pl_on)
+  contains
+    subroutine sadd(id, iqs)
+      integer, intent(in) :: id, iqs(:)
+      integer :: i
+      if (id > NPID) then
+        ierr=15; msg='casim_point_kernels: process id > NPID'; return
+      end if
+      if (id < 1) return
+      do i=1, size(iqs)
+        if (pslot(iqs(i), id) == 0) then
+          pt_nslot=pt_nslot+1
+          pslot(iqs(i), id)=pt_nslot
+        end if
+      end do
+    end subroutine sadd
+    subroutine pladd(il, ids, ons)
+      integer, intent(in) :: il, ids(:)
+      logical, intent(in) :: ons(:)
+      pl_n(il)=size(ids)
+      pl_id(1:size(ids), il)=ids
+      pl_on(1:size(ids), il)=ons
+      if (any(ids > NPID)) then
+        ierr=15; msg='casim_point_kernels: process id > NPID'
+      end if
+    end subroutine pladd
+  end subroutine ice_init
 
   !> Branch counters to the host (and cleared there and on the device)
   subroutine casim_warm_pt_counts(cnt)
@@ -107,1208 +301,1464 @@ contains
     integer, intent(in) :: nz, nc
     if (ws_nz == nz .and. ws_nc >= nc) return
     if (allocated(ws_q)) deallocate(ws_q, ws_qm, ws_t, ws_d, ws_f, ws_fo, ws_act, ws_pw, ws_pc, ws_pe)
-    allocate(ws_q(nz, nc, NQW), ws_qm(nz, nc, NQW), ws_t(nz, nc, NQW), ws_d(nz, nc, 6), ws_f(nz, nc, 4), &
-         ws_fo(nz, nc, 2), ws_act(nz, nc), ws_pw(nc, 2), ws_pc(nc, 2), ws_pe(nz, nc, NQW))
+    if (allocated(ws_pr)) deallocate(ws_pr, ws_sig)
+    allocate(ws_q(nz, nc, pt_nq), ws_qm(nz, nc, pt_nq), ws_t(nz, nc, pt_nq), ws_d(nz, nc, pt_nd), ws_f(nz, nc, 10), &
+         ws_fo(nz, nc, 5), ws_act(nz, nc), ws_pw(nc, 5), ws_pc(nc, 5), ws_pe(nz, nc, pt_nq))
+    if (pt_ice) allocate(ws_pr(nz, nc, 0:pt_nslot), ws_sig(nz, nc))
     ws_nz=nz; ws_nc=nc
   end subroutine ws_alloc
 
   !> One CASIM call for nc columns. Arrays are present on the device (or host arrays in CPU builds).
   !! Metrics m_*(nz, nm) at CASIM levels (column c uses min(c, nm)). q_in, dq: state and source (per second) in
   !! CASIM slots; th absolute. tend out: rate per second. surf(:,1) cloud, surf(:,2) rain (= cloud + rain, as
-  !! col_surf_rain). dg(nz, nc, 8): praut, pracw, -prevp, pcond, psedl, psedr, dth_ce, dqv_ce (when dg_on).
+  !! col_surf_rain); ice: surf(:,3) ice + snow + graupel (col_surf_snow), surf(:,4) graupel (col_surf_graup).
+  !! dg(nz, nc, pt_ndg): praut, pracw, -prevp, pcond, psedl, psedr, dth_ce, dqv_ce (when dg_on); ice: 9-28 as col_dg.
   !! Columns 1..nc of arrays declared with ncd columns. mask_mode 0: per-point mask; 1: all points. nact: active points summed over substeps (count_act).
-  subroutine casim_warm_pt_step(nz, nc, ncd, nm, dt, m_rho, m_p, m_exner, m_dz, q_in, dq, tend, surf, dg_on, dg, &
-       mask_mode, ws_nan, count_act, nact)
-    integer, intent(in) :: nz, nc, ncd, nm, mask_mode   ! ncd: declared column extent of the arrays (>= nc)
+  subroutine casim_warm_pt_step(nz, nc, ncd, nm, nq, dt, m_rho, m_p, m_exner, m_dz, q_in, dq, w_in, tend, surf, dg_on, &
+       dg, mask_mode, ws_nan, count_act, nact)
+    integer, intent(in) :: nz, nc, ncd, nm, nq, mask_mode
     real(wp), intent(in) :: dt
     real(wp), intent(in) :: m_rho(nz, nm), m_p(nz, nm), m_exner(nz, nm), m_dz(nz, nm)
-    real(wp), intent(in) :: q_in(nz, ncd, NQW), dq(nz, ncd, NQW)
-    real(wp), intent(inout) :: tend(nz, ncd, NQW), surf(ncd, 2)
+    real(wp), intent(in) :: q_in(nz, ncd, nq), dq(nz, ncd, nq), w_in(nz, ncd)
+    real(wp), intent(inout) :: tend(nz, ncd, nq), surf(ncd, 4)
     logical, intent(in) :: dg_on, ws_nan, count_act
-    real(wp), intent(inout) :: dg(nz, ncd, 8)
+    real(wp), intent(inout) :: dg(nz, ncd, pt_ndg)
     integer, intent(out) :: nact
-    integer :: nsubsteps, nsubseds, n, nsed, c, k, iq, mc, na
-    ! CASIM_PT_ACTUALS: every scalar actual of a procedure call inside a kernel is a loop index, an array element, a
-    ! constant or a loop-private variable (stl, sdl, keep1, dgl, nzl, dgo, mml). Three nvfortran 25.7 defects:
-    ! (1) -acc=multicore passes a local of this routine by reference into a called procedure as 0 (firstprivate does
-    ! not help); (2) the -O2 inliner loses VALUE dummies of an inlined routine that passes them on in a call, so the
-    ! pt_* routines must not use VALUE dummies either; (3) -acc=multicore passes a DUMMY of this routine that is used
-    ! directly in one parallel region and passed to a procedure in another as an uninitialised temporary (dg_on: all
-    ! dg zero). Do not "simplify" the loop-private copies away or add VALUE.
-    real(wp) :: step_length, sed_length, qnan, stl, sdl
-    logical :: keep1, dgo
-    integer :: nzl, mml
-    real(wp) :: dgl(8)
-    real :: inv_allsubs
-    real(wp) :: q(NQW), qm(NQW), te(NQW), qi(NQW), dd(6), ff(4), pe(NQW), pw1, pw2
-    logical :: fo(2), act, lastsed
-
-    nsubsteps=max(1, ceiling(dt/max_step_length))
-    step_length=dt/nsubsteps
-    nsubseds=max(1, ceiling(step_length/max_sed_length))
-    sed_length=step_length/nsubseds
-    inv_allsubs = 1.0 / real( nsubseds * nsubsteps)
-    call ws_alloc(nz, nc)
+    ! CASIM_PT_NQ: two compiled copies of the step (casim_warm_pt_step.inc) and of the shared point routines
+    ! (casim_warm_pt_rt.inc), slot count a compile-time constant: _w (CASIM_PT_NQ = 6, warm) and _i (CASIM_PT_NQ = 12, ice).
     nact=0
-
-    if (ws_nan) then
-      qnan=transfer(-2251799813685248_8, 1.0_wp)   ! quiet NaN
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq)
-      do c=1, nc
-        do k=1, nz
-          do iq=1, NQW
-            ws_q(k,c,iq)=qnan; ws_qm(k,c,iq)=qnan; ws_t(k,c,iq)=qnan; ws_d(k,c,iq)=qnan; ws_pe(k,c,iq)=qnan
-          end do
-          ws_f(k,c,1)=qnan; ws_f(k,c,2)=qnan; ws_f(k,c,3)=qnan; ws_f(k,c,4)=qnan
-          ws_fo(k,c,1)=.true.; ws_fo(k,c,2)=.true.; ws_act(k,c)=.true.
-          if (k == 1) then
-            ws_pw(c,1)=qnan; ws_pw(c,2)=qnan; ws_pc(c,1)=qnan; ws_pc(c,2)=qnan
-          end if
-        end do
-      end do
+    if (nq /= pt_nq .or. (pt_ice .neqv. (nq == NQMAX)) .or. (nq /= NQW .and. nq /= NQMAX)) then
+      call mphys_flag_error(bad_values, 91)   ! nq must be the init value; no kernel runs
+      return
     end if
-
-    ! K0: qmod, tidy_qin, first queries (on qmod), state, tendency accumulators, passive check
-    !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, qm, dd)
-    do c=1, nc
-      do k=1, nz
-        mc=min(c, nm)
-        nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-        do iq=1, NQW
-          qm(iq)=q_in(k,c,iq)+dt*dq(k,c,iq)
-        end do
-        call pt_tidy_qin(qm, m_exner(k,mc))
-        call pt_query(cloud_params, qm, dd(1), dd(2), dd(3))
-        call pt_query(rain_params, qm, dd(4), dd(5), dd(6))
-        do iq=1, NQW
-          ws_qm(k,c,iq)=qm(iq); ws_q(k,c,iq)=qm(iq); ws_t(k,c,iq)=0.0_wp
-        end do
-        do iq=1, 6
-          ws_d(k,c,iq)=dd(iq)
-        end do
-        if (pt_qws(k, nzl, q_in(k,c,i_th), m_exner(k,mc), m_p(k,mc)) == 0.0) call mphys_flag_error(bad_values, 90)
-        if (k == 1) then
-          ws_pc(c,1)=0.0; ws_pc(c,2)=0.0
-        end if
-      end do
-    end do
-
-    do n=1, nsubsteps
-      ! K1: mask; flux 0 and flags false where K2 does not run; dg rates of the substep reset; precip_w reset
-      na=0
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q) reduction(+:na)
-      do c=1, nc
-        do k=1, nz
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq)
-          end do
-          act=pt_active(q, m_exner(k,mc), m_p(k,mc), mml)
-#ifdef CASIM_GPU_COUNT
-          if (n > 1 .and. act .and. .not. ws_act(k,c)) then
-            CNT(18)
-          end if
-#endif
-          ws_act(k,c)=act
-          if (act) na=na+1
-          if (.not. act) then
-            ws_f(k,c,1)=0.0_wp; ws_f(k,c,2)=0.0_wp; ws_f(k,c,3)=0.0_wp; ws_f(k,c,4)=0.0_wp
-            ws_fo(k,c,1)=.false.; ws_fo(k,c,2)=.false.
-          end if
-          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-          if (dgo) then
-            dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3); dgl(4)=dg(k,c,4); dgl(5)=dg(k,c,5); dgl(6)=dg(k,c,6)
-            call pt_dg_reset(dgl(1), dgl(2), dgl(3), dgl(4), dgl(5), dgl(6))
-            dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3); dg(k,c,4)=dgl(4); dg(k,c,5)=dgl(5); dg(k,c,6)=dgl(6)
-          end if
-          if (k == 1) then
-            ws_pw(c,1)=0.0; ws_pw(c,2)=0.0
-          end if
-        end do
-      end do
-      if (count_act) nact=nact+na
-
-#ifdef CASIM_GPU_FUSED
-      ! K2 (fused variant, -DCASIM_GPU_FUSED): the point kernel (active points)
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, dd, ff, fo, pe)
-      do c=1, nc
-        do k=1, nz
-          if (.not. ws_act(k,c)) cycle
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
-          end do
-          if (n == 1) then
-            do iq=1, 6
-              dd(iq)=ws_d(k,c,iq)
-            end do
-          else   ! the reference's query at the end of substep n-1
-            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
-            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
-          end if
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          call pt_k2e(k, nzl, stl, m_rho(k,mc), m_p(k,mc), m_exner(k,mc), q_in(k,c,i_th), q, &
-               dd(4), dd(5), dd(6), pe)
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-          dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3)
-          call pt_k2a(stl, m_rho(k,mc), m_exner(k,mc), q, qm, te, pe, dgo, dgl(1), dgl(2), dgl(3))
-          dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3)
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-          dgl(4)=dg(k,c,4)
-          call pt_k2b(stl, m_p(k,mc), m_exner(k,mc), q, qm, te, dgo, dgl(4))
-          dg(k,c,4)=dgl(4)
-          call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
-          call pt_query(rain_params, q, dd(4), dd(5), dd(6))
-          call pt_sedflux(cloud_params, k, nzl, q, m_rho(k,mc), dd(1), dd(2), dd(3), ff(1), ff(2), fo(1), .false.)
-          call pt_sedflux(rain_params, k, nzl, q, m_rho(k,mc), dd(4), dd(5), dd(6), ff(3), ff(4), fo(2), .true.)
-          do iq=1, NQW
-            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
-          end do
-          ws_f(k,c,1)=ff(1); ws_f(k,c,2)=ff(2); ws_f(k,c,3)=ff(3); ws_f(k,c,4)=ff(4)
-          ws_fo(k,c,1)=fo(1); ws_fo(k,c,2)=fo(2)
-        end do
-      end do
-#else
-      ! K2 split (default): K2e queries (n>1) and the rain evaporation rate; K2a other rates, ensure_positive, sum;
-      ! K2b condevp + sum; K2c queries + sedimentation fluxes. q, the tendency accumulators and the evaporation rate go
-      ! through ws between the stages (same operations, same order).
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, dd, pe)
-      do c=1, nc
-        do k=1, nz
-          if (.not. ws_act(k,c)) cycle
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq)
-          end do
-          if (n == 1) then
-            dd(4)=ws_d(k,c,4); dd(5)=ws_d(k,c,5); dd(6)=ws_d(k,c,6)
-          else   ! the reference's query at the end of substep n-1 (limit_psd may rewrite numbers)
-            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
-            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
-          end if
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          call pt_k2e(k, nzl, stl, m_rho(k,mc), m_p(k,mc), m_exner(k,mc), q_in(k,c,i_th), q, &
-               dd(4), dd(5), dd(6), pe)
-          do iq=1, NQW
-            ws_q(k,c,iq)=q(iq); ws_pe(k,c,iq)=pe(iq)
-          end do
-        end do
-      end do
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, pe)
-      do c=1, nc
-        do k=1, nz
-          if (.not. ws_act(k,c)) cycle
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq); pe(iq)=ws_pe(k,c,iq)
-          end do
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-          dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3)
-          call pt_k2a(stl, m_rho(k,mc), m_exner(k,mc), q, qm, te, pe, dgo, dgl(1), dgl(2), dgl(3))
-          dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3)
-          do iq=1, NQW
-            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
-          end do
-        end do
-      end do
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te)
-      do c=1, nc
-        do k=1, nz
-          if (.not. ws_act(k,c)) cycle
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
-          end do
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-          dgl(4)=dg(k,c,4)
-          call pt_k2b(stl, m_p(k,mc), m_exner(k,mc), q, qm, te, dgo, dgl(4))
-          dg(k,c,4)=dgl(4)
-          do iq=1, NQW
-            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
-          end do
-        end do
-      end do
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, dd)
-      do c=1, nc
-        do k=1, nz
-          if (.not. ws_act(k,c)) cycle
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq)
-          end do
-          call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
-          call pt_query(rain_params, q, dd(4), dd(5), dd(6))
-          call pt_sedflux(cloud_params, k, nzl, q, m_rho(k,mc), dd(1), dd(2), dd(3), ws_f(k,c,1), ws_f(k,c,2), &
-               ws_fo(k,c,1), .false.)
-          call pt_sedflux(rain_params, k, nzl, q, m_rho(k,mc), dd(4), dd(5), dd(6), ws_f(k,c,3), ws_f(k,c,4), &
-               ws_fo(k,c,2), .true.)
-          ws_q(k,c,i_nl)=q(i_nl); ws_q(k,c,i_nr)=q(i_nr)
-        end do
-      end do
-#endif
-
-      if (l_sed) then
-        do nsed=1, nsubseds
-          if (nsed > 1) then
-            ! K3a: queries on q (all points) and the fluxes
-            !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, dd)
-            do c=1, nc
-              do k=1, nz
-                mc=min(c, nm)
-                nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-                do iq=1, NQW
-                  q(iq)=ws_q(k,c,iq)
-                end do
-                call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
-                call pt_query(rain_params, q, dd(4), dd(5), dd(6))
-                call pt_sedflux(cloud_params, k, nzl, q, m_rho(k,mc), dd(1), dd(2), dd(3), ws_f(k,c,1), ws_f(k,c,2), &
-                     ws_fo(k,c,1), .false.)
-                call pt_sedflux(rain_params, k, nzl, q, m_rho(k,mc), dd(4), dd(5), dd(6), ws_f(k,c,3), ws_f(k,c,4), &
-                     ws_fo(k,c,2), .true.)
-                ws_q(k,c,i_nl)=q(i_nl); ws_q(k,c,i_nr)=q(i_nr)
-              end do
-            end do
-          end if
-          lastsed = nsed == nsubseds
-          ! K3b: apply (reads flux and flags at k+1 only)
-          !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, pw1, pw2)
-          do c=1, nc
-            do k=1, nz
-              mc=min(c, nm)
-              nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-              do iq=1, NQW
-                qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
-              end do
-              pw1=0.0_wp; pw2=0.0_wp
-              if (k == 1) then
-                pw1=ws_pw(c,1); pw2=ws_pw(c,2)
-              end if
-              sdl=sed_length   ! loop-private copy, see CASIM_PT_ACTUALS
-              ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-              dgl(5)=dg(k,c,5); dgl(6)=dg(k,c,6)
-              call pt_sedapply(k, nzl, sdl, m_rho(k,mc), m_dz(k,mc), ws_f(k,c,1), ws_f(min(k+1,nz),c,1), &
-                   ws_f(k,c,2), ws_f(min(k+1,nz),c,2), ws_f(k,c,3), ws_f(min(k+1,nz),c,3), ws_f(k,c,4), &
-                   ws_f(min(k+1,nz),c,4), ws_fo(k,c,1), ws_fo(min(k+1,nz),c,1), ws_fo(k,c,2), ws_fo(min(k+1,nz),c,2), &
-                   qm, q, te, dgo, dgl(5), dgl(6), pw1, pw2)
-              dg(k,c,5)=dgl(5); dg(k,c,6)=dgl(6)
-              if (k == 1) then   ! level-1 precipitation accumulators: only the k = 1 thread touches ws_pw
-                ws_pw(c,1)=pw1; ws_pw(c,2)=pw2
-              end if
-#ifdef CASIM_GPU_DEBUG
-              if (.not. all(abs(te) < huge(1.0_wp))) print '(A,3I6,6ES12.4,/,6ES12.4)', 'CASIMPT_DBG K3b', k, c, mc, te, &
-                   m_rho(k,mc), m_dz(k,mc), ws_f(k,c,3), ws_f(min(k+1,nz),c,3), qm(i_qr), dt
-#endif
-              do iq=1, NQW
-                ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
-              end do
-              if (k == 1 .and. lastsed) then
-                ws_pc(c,1)=ws_pc(c,1)+ws_pw(c,1)
-                ws_pc(c,2)=ws_pc(c,2)+ws_pw(c,2)
-              end if
-            end do
-          end do
-        end do
-      else
-        !$acc parallel loop default(present)
-        do c=1, nc
-          ws_pc(c,1)=ws_pc(c,1)+ws_pw(c,1)
-          ws_pc(c,2)=ws_pc(c,2)+ws_pw(c,2)
-        end do
-      end if
-    end do
-
-    ! K4a: query of the last substep (nsubsteps>1, before tidy2) and qtidy(tidy2), its sum and update_q
-    if (nsubsteps > 1 .or. sw_tidy2) then
-      !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, dd)
-      do c=1, nc
-        do k=1, nz
-          mc=min(c, nm)
-          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, NQW
-            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
-          end do
-          if (nsubsteps > 1) then
-            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
-            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
-          end if
-          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
-          if (sw_tidy2) call pt_qtidy(stl, m_exner(k,mc), q, qm, te)
-          do iq=1, NQW
-            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
-          end do
-        end do
-      end do
+    if (pt_ice) then
+      call casim_warm_pt_step_i(nz, nc, ncd, nm, nq, dt, m_rho, m_p, m_exner, m_dz, q_in, dq, w_in, tend, surf, dg_on, &
+           dg, mask_mode, ws_nan, count_act, nact)
+    else
+      call casim_warm_pt_step_w(nz, nc, ncd, nm, nq, dt, m_rho, m_p, m_exner, m_dz, q_in, dq, w_in, tend, surf, dg_on, &
+           dg, mask_mode, ws_nan, count_act, nact)
     end if
-
-    ! K4b: final tendency, surface rates, dg cond/evap
-    !$acc parallel loop collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, keep1, qm, te, qi)
-    do c=1, nc
-      do k=1, nz
-        mc=min(c, nm)
-        nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-        do iq=1, NQW
-          qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq); qi(iq)=q_in(k,c,iq)
-        end do
-        do iq=1, NQW
-          te(iq)=te(iq)+qm(iq)- qi(iq)-dq(k,c,iq)*dt
-          te(iq)=te(iq)/dt
-          tend(k,c,iq)=te(iq)
-        end do
-#ifdef CASIM_GPU_DEBUG
-        if (.not. all(abs(te) < huge(1.0_wp))) print '(A,2I6,6ES12.4,/,6ES12.4,/,6ES12.4,/,ES12.4)', 'CASIMPT_DBG K4', k, c, &
-             te, qm, qi, dt
-#endif
-        if (k == 1) then
-          ws_pc(c,1) = ws_pc(c,1) * inv_allsubs
-          ws_pc(c,2) = ws_pc(c,2) * inv_allsubs
-          ws_pc(c,2) = ws_pc(c,1) + ws_pc(c,2)
-          surf(c,1)=ws_pc(c,1); surf(c,2)=ws_pc(c,2)
-        end if
-        keep1=nsubsteps == 1 .and. nsubseds == 1   ! loop-private actual (see stl)
-        ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-        if (dgo) then
-          dgl(4)=dg(k,c,4); dgl(7)=dg(k,c,7); dgl(8)=dg(k,c,8)
-          call pt_dg_cond(keep1, dgl(4), 1.0_wp/m_exner(k,mc), &
-               dgl(7), dgl(8))
-          dg(k,c,4)=dgl(4); dg(k,c,7)=dgl(7); dg(k,c,8)=dgl(8)
-        end if
-      end do
-    end do
   end subroutine casim_warm_pt_step
 
-  ! ---------------------------------------------------------------------------------------------- point routines
 
-  !> qws as set_passive_column (theta of the input state; qws(nz)=1e-8)
-  real(wp) function pt_qws(k, nz, th_in, exner, p)
-    !$acc routine seq
-    integer, intent(in) :: k, nz
-    real(wp), intent(in) :: th_in, exner, p
-    real(wp) :: TdegK
-    TdegK=th_in*exner
-    pt_qws=qsaturation(TdegK, p/100.0)
-    if (k == nz) pt_qws=1.0e-8
-  end function pt_qws
+  ! ---- CASIM_PT_NQ copies (see casim_warm_pt_step): ice (12 slots, routine names as written), then warm (6 slots, _w)
+#define CASIM_PT_NQ 12
+#define CASIM_PT_STEP_NAME casim_warm_pt_step_i
+#include "casim_warm_pt_step.inc"
+#include "casim_warm_pt_rt.inc"
+#undef CASIM_PT_STEP_NAME
+#undef CASIM_PT_NQ
+#define CASIM_PT_NQ 6
+#define CASIM_PT_STEP_NAME casim_warm_pt_step_w
+#define pt_qws pt_qws_w
+#define pt_active pt_active_w
+#define pt_dg_reset pt_dg_reset_w
+#define pt_dg_cond pt_dg_cond_w
+#define pt_tidy_qin pt_tidy_qin_w
+#define pt_query pt_query_w
+#define pt_k2e pt_k2e_w
+#define pt_k2a pt_k2a_w
+#define pt_k2b pt_k2b_w
+#define pt_update_q pt_update_q_w
+#define pt_raut pt_raut_w
+#define pt_racw pt_racw_w
+#define pt_racr pt_racr_w
+#define pt_revp pt_revp_w
+#define pt_ventilation pt_ventilation_w
+#define pt_ensure_positive pt_ensure_positive_w
+#define pt_condevp pt_condevp_w
+#define pt_sedflux pt_sedflux_w
+#define pt_sedapply pt_sedapply_w
+#define pt_sedrate pt_sedrate_w
+#define pt_qtidy pt_qtidy_w
+#include "casim_warm_pt_step.inc"
+#include "casim_warm_pt_rt.inc"
+#undef pt_qws
+#undef pt_active
+#undef pt_dg_reset
+#undef pt_dg_cond
+#undef pt_tidy_qin
+#undef pt_query
+#undef pt_k2e
+#undef pt_k2a
+#undef pt_k2b
+#undef pt_update_q
+#undef pt_raut
+#undef pt_racw
+#undef pt_racr
+#undef pt_revp
+#undef pt_ventilation
+#undef pt_ensure_positive
+#undef pt_condevp
+#undef pt_sedflux
+#undef pt_sedapply
+#undef pt_sedrate
+#undef pt_qtidy
+#undef CASIM_PT_STEP_NAME
+#undef CASIM_PT_NQ
 
-  !> Mask: any condensate or number, or near saturation (a superset of every K2 gate)
-  logical function pt_active(q, exner, p, mask_mode)
-    !$acc routine seq
-    real(wp), intent(in) :: exner, p
-    real(wp), intent(in) :: q(NQW)
-    integer, intent(in) :: mask_mode
-    real(wp) :: qs
-    if (mask_mode == 1) then
-      pt_active=.true.; return
-    end if
-    pt_active = q(i_ql) /= 0.0_wp .or. q(i_qr) /= 0.0_wp .or. q(i_nl) /= 0.0_wp .or. q(i_nr) /= 0.0_wp
-#ifndef CASIM_GPU_FAULT_ACTIVE_SAT
-    if (.not. pt_active) then
-      qs=qsaturation(q(i_th)*exner, p/100.0)
-      if (qs /= 0.0_wp) pt_active = q(i_qv)/qs > 1.0_wp - 2.0_wp*ss_small
-    end if
-#endif
-  end function pt_active
 
-  subroutine pt_dg_reset(d1, d2, d3, d4, d5, d6)
-    !$acc routine seq
-    real(wp), intent(out) :: d1, d2, d3, d4, d5, d6
-    real(wp) :: pz
-    pz=0.0_wp
-    d1=0.0_wp; d2=0.0_wp; d3=0.0_wp; d4=0.0_wp; d5=0.0_wp; d6=0.0_wp
-    if (sw_prevp) d3=-1.0 * pz    ! column_dg_gather: -1.0 * procs (= -0 where nothing ran)
-  end subroutine pt_dg_reset
 
-  !> col_dg 7-8 (microphysics_column end): the i_cond rate left in procs (zero after zero_procs with substeps)
-  subroutine pt_dg_cond(l_keep, pcond, rexner, d7, d8)
-    !$acc routine seq
-    logical, intent(in) :: l_keep
-    real(wp), intent(in) :: pcond, rexner
-    real(wp), intent(out) :: d7, d8
-    real(wp) :: pc
-    pc=0.0_wp
-    if (l_keep) pc=pcond
-    d7=pc * Lv/cp * rexner
-    d8=-(pc)
-  end subroutine pt_dg_cond
+  ! ============================================================================== ice (option 22222)
+  ! Point copies of the CASIM ice routines (supported ice options). Rates go to ws_pr(k, c, pslot(iq, id)) (PRW);
+  ! slot 0 is a sink for pairs without a slot (never read; CASIM_GPU_DEBUG checks it stays 0). Reads through pt_prr (0 for
+  ! a pair without a slot, as procs after zero_procs). dd(3*id-2:3*id) = n0, lam, mu of species id (1..5).
+  ! Passive values of the point: rho, p, exner, TdegK = th_in*exner, TdegC = TdegK - 273.15, qws0 (qsaturation at
+  ! 273.15 K), w; lTcold = .not. TdegK > 273.15; sig = l_sigevap of the substep (ws_sig).
 
-  !> tidy_qin (mphys_tidy.F90), warm, called without l_negonly: qin_thresh = thresh_tidy
-  subroutine pt_tidy_qin(q, exner)
+  real(wp) function pt_prr(k, c, iq, id)
     !$acc routine seq
-    real(wp), intent(inout) :: q(NQW)
-    real(wp), intent(in) :: exner
-    logical :: ql_reset, nl_reset, qr_reset, nr_reset
-    nl_reset=.false.
-    nr_reset=.false.
-    ql_reset=q(i_ql) < 0.0 .or. (q(i_ql) < thresh_tidy(i_ql) .and. q(i_ql) >0)
-    if (l_2mc) then
-      nl_reset=q(i_nl) < 0.0 .or. (q(i_nl) < thresh_tidy(i_nl) .and. q(i_nl) >0) .or. &
-           (q(i_nl) > 0.0 .and. q(i_ql) <= 0.0)
-      ql_reset=ql_reset .or. (q(i_ql) > 0.0 .and. q(i_nl) <= 0.0)
-    end if
-    qr_reset=q(i_qr) < 0.0 .or. (q(i_qr) < thresh_tidy(i_qr) .and. q(i_qr) > 0.0)
-    if (l_2mr) then
-      nr_reset=q(i_nr) < 0.0 .or. (q(i_nr) < thresh_tidy(i_nr) .and. q(i_nr) > 0.0) .or. &
-           (q(i_nr) > 0.0 .and. q(i_qr) <= 0.0)
-      qr_reset=qr_reset .or. (q(i_qr) > 0.0 .and. q(i_nr) <= 0.0)
-    end if
-    if (ql_reset .or. nl_reset) then
-      CNT(1)
-      if (l_tidy_conserve_E) q(i_th)=q(i_th)-Lv/cp*q(i_ql)/exner
-      if (l_tidy_conserve_q) q(i_qv)=q(i_qv)+q(i_ql)
-      q(i_ql)=0.0
-      if (l_2mc) then
-        q(i_nl)=0.0
-      end if
-    end if
-    if (qr_reset .or. nr_reset) then
-      CNT(2)
-      if (l_tidy_conserve_E) q(i_th)=q(i_th)-Lv/cp*q(i_qr)/exner
-      if (l_tidy_conserve_q) q(i_qv)=q(i_qv)+q(i_qr)
-      q(i_qr)=0.0
-      if (l_2mr) then
-        q(i_nr)=0.0
-      end if
-    end if
-  end subroutine pt_tidy_qin
-
-  !> query_distributions (distributions.F90) for one point, 2-moment, cf=1, not l_kfsm: n0, lam, mu; limit_psd
-  !! may rewrite the number in q
-  subroutine pt_query(params, q, n0, lam, mu)
-    !$acc routine seq
-    type(hydro_params), intent(in) :: params
-    real(wp), intent(inout) :: q(NQW)
-    real(wp), intent(out) :: n0, lam, mu
-    integer :: i1, i2
-    real(wp) :: alpha, D0, cf, q1_in, m2_in, m1, m2
-    i1=params%i_1m
-    i2=params%i_2m
-    lam=0.0
-    mu=0.0
-    n0=0.0
-    m1=q(i1)/params%c_x
-    m2=q(i2)
-    cf=1.0
-    q1_in=q(i1) / cf
-    m2_in=m2 / cf
-    if (q(i1) > 0.0) then
-      call get_slope_generic(params, n0, lam, mu, q1_in, m2_in)
-    end if
-    if (l_limit_psd .and. params%l_2m) then
-      if (l_adjust_D0) then
-        if (q(i1) .gt. 0.0) then
-          D0=(1+mu)/lam
-          if (D0 > params%Dmax) then
-            CNT(3+2*(params%id-1))
-            alpha=D0/params%Dmax
-            lam=alpha*lam
-            n0=alpha**(params%p1)*n0
-            q(i2)=n0*cf  !grid mean
-          end if
-          if (D0 < params%Dmin) then
-            CNT(4+2*(params%id-1))
-            alpha=D0/params%Dmin
-            lam=alpha*lam
-            n0=alpha**(params%p1)*n0
-            q(i2)=n0  *cf  !grid mean
-          end if
-        end if
-      end if
-    end if
-    if ( m1 > 0.0 ) then
-      if (params % l_1m .and. lam <= 0.0) call mphys_flag_error(bad_values, 101)
-      if (params % l_2m .and. n0 <= 0.0) call mphys_flag_error(bad_values, 102)
-    end if
-  end subroutine pt_query
-
-  !> Rain evaporation rate of a point (revp with ventilation), from q before the substep's processes
-  subroutine pt_k2e(k, nz, dt, rho, p, exner, th_in, q, n0r, lamr, mur, pe)
-    !$acc routine seq
-    integer, intent(in) :: k, nz
-    real(wp), intent(in) :: dt, rho, p, exner, th_in, n0r, lamr, mur
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(out) :: pe(NQW)
-    real(wp) :: TdegK, qws
-    integer :: iq
-    TdegK=th_in*exner
-    qws=pt_qws(k, nz, th_in, exner, p)
-    do iq=1, NQW
-      pe(iq)=0.0_wp
-    end do
-    if (sw_prevp) call pt_revp(dt, rho, TdegK, qws, q, n0r, lamr, mur, pe)
-  end subroutine pt_k2e
-
-  !> One process substep of a point, part a: rates (evaporation from pt_k2e), ensure_positive, the gpl_18 sum,
-  !> update_q (fixneg); dg 1-3
-  subroutine pt_k2a(dt, rho, exner, q, qm, te, pe, dg_on, dg1, dg2, dg3)
-    !$acc routine seq
-    real(wp), intent(in) :: dt, rho, exner
-    real(wp), intent(in) :: pe(NQW)
-    real(wp), intent(inout) :: q(NQW), te(NQW)
-    real(wp), intent(in) :: qm(NQW)
-    logical, intent(in) :: dg_on
-    real(wp), intent(inout) :: dg1, dg2, dg3
-    real(wp) :: pr(NQW, 4), tt(NQW), rexner
-    integer :: iq, i
-    rexner=1.0/exner
-    do i=1, 4
-      do iq=1, NQW
-        pr(iq, i)=0.0_wp
-      end do
-    end do
-    if (sw_praut) call pt_raut(dt, rho, q, pr(:, P_AUT))
-    if (sw_pracw) call pt_racw(q, pr(:, P_ACW))
-    if (sw_pracr) call pt_racr(dt, rho, q, pr(:, P_ACR))
-    do iq=1, NQW
-      pr(iq, P_EVP)=pe(iq)
-    end do
-    if (sw_praut .and. sw_pracw) then
-      if (l_pos5) call pt_ensure_positive(dt, q, pr, cloud_params, .false.)
-    end if
-    if (sw_prevp) then
-      if (l_pos6) call pt_ensure_positive(dt, q, pr, rain_params, .true.)
-    end if
-    ! sum_procs gpl_18 (praut, pracw, pracr, prevp), thermal exchange
-    do iq=1, NQW
-      tt(iq)=0.0_wp
-      do i=1, 4
-        tt(iq)=tt(iq)+pr(iq, i)*dt
-      end do
-    end do
-    tt(i_th)=(tt(i_ql)+tt(i_qr))*Lv/cp * rexner
-    do iq=1, NQW
-      te(iq)=te(iq)+tt(iq)
-    end do
-    call pt_update_q(qm, q, te, .true.)
-    if (dg_on) then   ! column_dg_gather(ic, 0), slots 1-3
-      dg1=0.0_wp; dg2=0.0_wp; dg3=0.0_wp
-      if (sw_praut) dg1=pr(rain_params%i_1m, P_AUT)
-      if (sw_pracw) dg2=pr(rain_params%i_1m, P_ACW)
-      if (sw_prevp) dg3=-1.0 * pr(rain_params%i_1m, P_EVP)
-    end if
-  end subroutine pt_k2a
-
-  !> Part b: condevp (+activation), the gpl_22 sum, update_q (fixneg); dg 4
-  subroutine pt_k2b(dt, p, exner, q, qm, te, dg_on, dg4)
-    !$acc routine seq
-    real(wp), intent(in) :: dt, p, exner
-    real(wp), intent(in) :: qm(NQW)
-    real(wp), intent(inout) :: q(NQW), te(NQW)
-    logical, intent(in) :: dg_on
-    real(wp), intent(inout) :: dg4
-    real(wp) :: pc(NQW), tt(NQW), rexner
-    integer :: iq
-    rexner=1.0/exner
-    do iq=1, NQW
-      pc(iq)=0.0_wp
-    end do
-    if (sw_pcond) then
-      call pt_condevp(dt, p, exner, q, pc)
-      do iq=1, NQW
-        tt(iq)=0.0_wp
-        tt(iq)=tt(iq)+pc(iq)*dt
-      end do
-      tt(i_th)=(tt(i_ql)+tt(i_qr))*Lv/cp * rexner
-      do iq=1, NQW
-        te(iq)=te(iq)+tt(iq)
-      end do
-      call pt_update_q(qm, q, te, .true.)
-    end if
-    if (dg_on) then
-      dg4=0.0_wp
-      if (sw_pcond) dg4=pc(cloud_params%i_1m)
-    end if
-  end subroutine pt_k2b
-
-  !> update_q (micro_main.F90): q = qmod + tend, then (l_fixneg) non-positive numbers zero number and mass
-  subroutine pt_update_q(qm, q, te, l_fix)
-    !$acc routine seq
-    real(wp), intent(in) :: qm(NQW), te(NQW)
-    real(wp), intent(inout) :: q(NQW)
-    logical, intent(in) :: l_fix
-    integer :: iq
-    do iq=1, NQW
-      q(iq)=qm(iq)+te(iq)
-    end do
-    if (l_fix) then
-      do iq=1, NQW
-        if (iq==i_nr .and. q(iq)<=0.0) then
-          if (q(iq) < 0.0 .or. q(i_qr) /= 0.0) then
-            CNT(10)
-          end if
-          q(iq)=0.0
-          q(i_qr)=0.0
-        end if
-        if (iq==i_nl .and. q(iq)<=0.0) then
-          if (q(iq) < 0.0 .or. q(i_ql) /= 0.0) then
-            CNT(9)
-          end if
-          q(iq)=0.0
-          q(i_ql)=0.0
-        end if
-      end do
-    end if
-  end subroutine pt_update_q
-
-  !> raut (autoconversion.F90), cf=1, not l_rp2_casim
-  subroutine pt_raut(dt, rho, q, pr)
-    !$acc routine seq
-    real(wp), intent(in) :: dt, rho
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(inout) :: pr(NQW)
-    real(wp) :: dmass, dnumber1, dnumber2, cloud_mass, cloud_number, mu_qc, cf_liquid
-    cf_liquid = 1.0_wp
-    cloud_mass=q(i_ql)/cf_liquid
-    if (l_2mc) then
-      cloud_number=q(i_nl)/cf_liquid
+    integer, intent(in) :: k, c, iq, id
+    integer :: s
+    s=pslot(iq, id)
+    if (s > 0) then
+      pt_prr=ws_pr(k, c, s)
     else
-      cloud_number=fixed_cloud_number
+      pt_prr=0.0_wp
     end if
-    if (cloud_mass *cf_liquid> ql_small .and. &
-         cloud_number * cf_liquid > nl_small) then
-      if (l_kk00) then
-         dmass = 1350.*cloud_mass**2.47*  &
-              (cloud_number/1.e6*rho)**(-1.79)
+  end function pt_prr
+
+  !> inuc (ice_nucleation.F90), iopt_inuc 0 (default case), cf = 1, no aerosol
+  subroutine pt_i_inuc(k, c, dt, lTcold, q, rho, p, exner)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, p, exner
+    logical, intent(in) :: lTcold
+    real(wp), intent(in) :: q(NQMAX)
+    real(wp) :: dmass, dnumber, Tc, Tk, th, qv, ice_number, cloud_number, cloud_mass, qs, qis, dN_imm, dN_contact, ql, &
+         Si, Sw, cf_liquid, cf_ice
+    logical :: l_condition
+    if (lTcold) then
+      th=q(i_th)
+      Tk=th*exner
+      qs=qsaturation(Tk, p/100.0)
+      qis=qisaturation(Tk, p/100.0)
+      qv=q(i_qv)
+      if (qs > 0.0) then
+        Sw=qv/qs - 1.0
       else
-         dmass = 7.98e10*cloud_mass**4.22*  &
-              (cloud_number/1.e6*rho)**(-3.01)
-      endif
-      dmass=min(.25*cloud_mass/dt, dmass)
-      if (l_preventsmall .and. dmass < qr_small) dmass=0.0
-#ifdef CASIM_GPU_FAULT_RAUT
-      dmass=dmass*(1.0_wp+1.0e-6_wp)   ! deliberate fault: point rate
-#endif
-      if (l_2mc) dnumber1=dmass/(cloud_mass/cloud_number)
-      mu_qc=min(15.0_wp, (1000.0E6/cloud_number + 2.0))
-      if (l_2mr) dnumber2=dmass/(rain_params%c_x*(mu_qc/3.0)*(50.0E-6)**3)
-          if (dnumber2 > dnumber1) Then
-             dnumber2 = dnumber1
-          endif
-      dmass=dmass*cf_liquid
-      dnumber1=dnumber1*cf_liquid
-      dnumber2=dnumber2*cf_liquid
-      pr(i_ql)=-dmass
-      pr(i_qr)=dmass
+        Sw=-999.0
+      end if
+      if (qis > 0.0) then
+        Si=qv/qis - 1.0
+      else
+        Si=-999.0
+      end if
+      cf_liquid=1.0
+      cf_ice=1.0
+      qv=q(i_qv)
+      th=q(i_th)
+      ql=q(i_ql)
+      Tk=th*exner
+      cloud_mass=q(i_ql) / cf_liquid
       if (cloud_params%l_2m) then
-        pr(i_nl)=-dnumber1
-      end if
-      if (rain_params%l_2m) then
-        pr(i_nr)=dnumber2
-      end if
-    end if
-  end subroutine pt_raut
-
-  !> racw (accretion.F90), KK (l_kk_acw), cf=1
-  subroutine pt_racw(q, pr)
-    !$acc routine seq
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(inout) :: pr(NQW)
-    real(wp) :: dmass, dnumber, cloud_mass, cloud_number, rain_mass, cf_liquid, cf_rain
-    cf_liquid=1.0_wp
-    cf_rain=1.0_wp
-    cloud_mass = q(i_ql) / cf_liquid
-    rain_mass = q(i_qr) / cf_rain
-    if (l_2mc ) then
-      cloud_number=q(i_nl) / cf_liquid
-    else
-      cloud_number=fixed_cloud_number / cf_liquid
-    end if
-    if (cloud_mass*cf_liquid > ql_small .and. rain_mass*cf_rain > qr_small) then
-      if (l_kk00) then
-        dmass = MIN(0.9*cloud_mass, 67.0*(cloud_mass*rain_mass)**1.15)
+        cloud_number=q(i_nl) / cf_liquid
       else
-        dmass = min(0.9*cloud_mass, 8.53*(cloud_mass**1.05)*(rain_mass)**0.98)
-      endif
-      if (l_preventsmall .and. dmass < qr_small) dmass=0.0
-      if (l_2mc) dnumber=dmass/(cloud_mass/cloud_number)
-      pr(i_ql)=-dmass
-      pr(i_qr)=dmass
-      if (l_2mc) then
-        pr(i_nl)=-dnumber
+        cloud_number=cloud_params%fix_N0
       end if
-    end if
-  end subroutine pt_racw
-
-  !> racr (aggregation.F90), Beheng
-  subroutine pt_racr(dt, rho, q, pr)
-    !$acc routine seq
-    real(wp), intent(in) :: dt, rho
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(inout) :: pr(NQW)
-    real(wp) :: dnumber, Dr, Eff, rain_mass, rain_number
-    dnumber=0.0
-    if (l_2mr) then
-      rain_mass=q(i_qr)
-      rain_number=q(i_nr)
-      if (rain_mass > qr_small .and. rain_number>nr_small) then
-        CNT(14)
-        Dr=(.75/pi)*(rain_mass/rain_number/rhow)**(1.0/d_r)
-        if ( Dr < 600.0e-6) then
-          Eff=.5
+      Tc=Tk - 273.15
+      l_condition=(( Sw >= -0.001 .and. Tc < -8 .and. Tc > -38) .or. &
+           Si >= 0.08)
+      if (l_condition) then
+        if (ice_params%l_2m)then
+          ice_number=q(i_ni) / cf_ice
         else
-          Eff=0.0
+          ice_number=1.e3 ! PRAGMATIC SM HACK
         end if
-        dnumber=Eff * 8.0 * rain_number * rain_mass * rho   ! #/kg/s
-        dnumber=rain_number * min( dnumber*dt/rain_number, 0.5  )/dt
-        pr(i_nr)=-dnumber
-      end if
-    end if
-  end subroutine pt_racr
-
-  !> revp (evaporation.F90) with ventilation_1M_2M (ventfac.F90), cf=1, not l_gamma_online
-  subroutine pt_revp(dt, rho, TdegK, qws, q, n0, lam, mu, pr)
-    !$acc routine seq
-    real(wp), intent(in) :: dt, rho, TdegK, qws, n0, lam, mu
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(inout) :: pr(NQW)
-    real(wp) :: m1, m2, dm1, dmass, dnumber, V_r, AB, rain_mass, rain_number, qv, cf
-    logical :: l_rain_test
-    qv=q(i_qv)
-    rain_mass=q(i_qr)
-    if (l_2mr)rain_number=q(i_nr)
-    if (qv/qws < 1.0-ss_small .and. q(i_ql) < ql_tidy .and. rain_mass > qr_tidy) then
-      m1=rain_mass/c_r
-      if (l_2mr) m2=rain_number
-      l_rain_test=.false.
-      if (l_2mr) l_rain_test=rain_number>0
-      if (rain_mass > qr_small .and. (.not. l_2mr .or. l_rain_test)) then
-        cf=1.0_wp
-        call pt_ventilation(rho, V_r, n0, lam, mu, rain_params)
-        AB=1.0/(Lv**2/(Rv*ka)*rho*TdegK**(-2)+1.0/(Dv*qws))
-        dmass=(1.0-qv/qws)*V_r*AB  *cf !grid mean
-        dmass=MIN(dmass,rain_mass/dt)
-      else
-        dmass=rain_mass/dt
-      end if
-      dm1=dmass/c_r
-      if (l_2mr) then
-        dnumber=0.0
-        if (l_inhom_revp) dnumber=dm1*m2/m1
-      end if
-      if (l_2mr) then
-        if (dnumber*dt > rain_number .or. dmass*dt >= rain_mass-qr_tidy) then
-          CNT(13)
-          dmass=rain_mass/dt
-          dnumber=rain_number/dt
+        dN_contact=0.0
+        dN_imm=0.0
+        if (ql * cf_liquid > ql_small) then  !only make ice when liquid present
+          dN_imm=5.0*exp(-0.304*Tc)/rho
+          if (iopt_act .eq. 0) then !for fixed number concs adjust the rate
+            if (l_nudge_to_cooper) then
+              dN_imm =  (dN_imm-ice_number)*0.8
+            else
+              dN_imm = MAX( dN_imm-ice_number, 0.0 )
+            end if
+          endif
+        endif
+        if (cloud_params%l_2m) dN_imm=min(dN_imm, cloud_number)
+        dN_imm=dN_imm/dt
+        dN_contact=dN_contact/dt
+        dnumber=dN_imm + dN_contact
+        dnumber=min(dnumber, cloud_number/dt)  !this is limit for condensation/imm fzg
+        dnumber=dnumber*cf_liquid
+        cloud_number=cloud_number*cf_liquid
+        cloud_mass=cloud_mass*cf_liquid
+        if (dnumber > ni_tidy) then
+          CNT(21)
+          dmass=cloud_mass*dnumber/cloud_number
+          PRW(i_qi, i_inuc%id)=dmass
+          if (l_2mi) then
+            PRW(i_ni, i_inuc%id)=dnumber
+          end if
+          if (cloud_params%l_2m) then
+            PRW(i_nl, i_inuc%id)=-dnumber
+          end if
+          PRW(i_ql, i_inuc%id)=-dmass
         end if
       end if
-      pr(i_qr)=-dmass
-      pr(i_qv)=dmass
-      if (l_2mr) then
-        pr(i_nr)=-dnumber
-      end if
     end if
-  end subroutine pt_revp
+  end subroutine pt_i_inuc
 
-  subroutine pt_ventilation(rho, V, n0, lam, mu, params)
+  !> saut (snow_autoconversion.F90), not l_harrington
+  subroutine pt_i_saut(k, c, dt, lTcold, q, dd)
     !$acc routine seq
-    real(wp), intent(in) :: rho, n0, lam, mu
-    real(wp), intent(out) :: V
-    type(hydro_params), intent(in) :: params
-    real(wp) :: T1, T2, Sc, a_x, b_x, f_x
-    a_x=params%a_x
-    b_x=params%b_x
-    f_x=params%f_x
-    Sc=visair/Dv
-    T1=vent_1*(mu+1.0)/lam
-    T2=vent_2*Sc**(1.0/3.0)*SQRT(a_x*SQRT(rho0*rho)/visair)
-    V=2.0*pi*n0*rho*(T1+T2*params%gam_0p5bx_mu_2p5/params%gam_1_mu &
-         *(1.0 + 0.5*f_x/lam)**(-(0.5*b_x + mu + 2.5))*lam**(-0.5*b_x-1.5))
-  end subroutine pt_ventilation
-
-  !> ensure_positive (mphys_tidy.F90), warm lists: cloud (l_rain false): scalable praut, pracw; rain (l_rain true):
-  !! scalable prevp, nonscalable praut, pracw. l_rescale_on_number is .false. (parameter).
-  subroutine pt_ensure_positive(dt, q, pr, params, l_rain)
-    !$acc routine seq
+    integer, intent(in) :: k, c
     real(wp), intent(in) :: dt
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(inout) :: pr(NQW, 4)
+    logical, intent(in) :: lTcold
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    real(wp) :: dmass, dnumber, ice_lam, ice_mu, ice_mass, ice_number, lami_min
+    logical :: l_condition
+    if (lTcold) then
+      ice_mass=q(i_qi)
+      if (ice_params%l_2m) then
+        ice_number=q(i_ni)
+      else
+        ice_number=fixed_ice_number
+      end if
+      if (ice_mass >= thresh_small(i_qi) .and. ice_number >= thresh_small(i_ni)) then
+        ice_mu=dd(3*ice_params%id)
+        ice_lam=dd(3*ice_params%id-1)
+        lami_min=(1.0 + ice_mu)/DImax
+        l_condition=ice_lam < lami_min ! LEM autconversion
+        if (l_condition) then
+          dmass=((lami_min/ice_lam)**ice_params%d_x - 1.0)*ice_mass/tau_saut
+          if (ice_mass < dmass*dt) then
+            dmass=.5*ice_mass/dt
+          end if
+          dmass=min(dmass, .5*ice_mass/dt)
+          dnumber=dmass/(ice_params%c_x*DI2S**ice_params%d_x)
+          if (ice_number < dnumber*dt) then
+            dnumber=dmass/ice_mass * ice_number
+          end if
+          if (dmass*dt > thresh_small(i_qs)) then
+            CNT(22)
+            PRW(i_qi, i_saut%id)=-dmass
+            PRW(i_qs, i_saut%id)=dmass
+            if (ice_params%l_2m) then
+              PRW(i_ni, i_saut%id)=-dnumber
+            end if
+            if (snow_params%l_2m) then
+              PRW(i_ns, i_saut%id)=dnumber
+            end if
+          end if
+        end if
+      end if
+    end if
+  end subroutine pt_i_saut
+
+  !> iacc (ice_accretion.F90), cf = 1 (not l_prf_cfrac), not l_rp2_casim, no aerosol. pz: params_snow present.
+  subroutine pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, params_X, params_Y, params_Z, pz)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, TdegK, TdegC
+    logical, intent(in) :: lTcold, sig, pz
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    type(hydro_params), intent(in) :: params_X, params_Y, params_Z
+    integer :: iproc
+    real(wp) :: dmass_X, dmass_Y, dmass_Z, dnumber_X, dnumber_Y, dnumber_Z, number_X, mass_X, mass_Y, number_Y
+    real(wp) :: n0_X, lam_X, mu_X, n0_Y, lam_Y, mu_Y, cf_X, cf_Y, overlap_cf, Eff
+    logical :: l_condition, l_alternate_Z, l_slow, l_Zi_2m
+    integer :: Zid, Zi_1m, Zi_2m
+    dmass_X = 0.0_wp
+    dnumber_X = 0.0_wp
+    iproc=0
+    if (lTcold) then
+      cf_X=1.0
+      cf_Y=1.0
+      mass_Y=q(params_Y%i_1m) / cf_Y  !only do cloud species
+      mass_X=q(params_X%i_1m) / cf_X  !only do cloud species
+      l_condition=mass_X * cf_X > thresh_small(params_X%i_1m) .and. &
+           mass_Y * cf_Y > thresh_small(params_Y%i_1m)
+#ifndef CASIM_GPU_FAULT_ICE_SIG
+      if ((params_X%id .eq. rain_params%id .or. params_Y%id .eq. rain_params%id) &
+           .and. sig)  l_condition =.false.
+#endif
+      if (l_condition) then
+        number_X=0.0
+        dnumber_Y=0.0
+        Zid = params_Z%id
+        Zi_1m = params_Z%i_1m
+        if (params_Z%l_2m) then
+          l_Zi_2m = params_Z%l_2m
+          Zi_2m = params_Z%i_2m
+        endif
+        if (params_X%id .eq. rain_params%id .and.  params_Y%id .eq. ice_params%id) then
+          if (mass_X > thresh_sig(params_X%i_1m) .and. l_g .and. l_raci_g) then
+            Zid = params_Z%id
+            Zi_1m = params_Z%i_1m
+            if (params_Z%l_2m) then
+              l_Zi_2m = params_Z%l_2m
+              Zi_2m = params_Z%i_2m
+            endif
+          else ! resulting hydrometeor is snow
+            if (pz) then
+              Zid = snow_params%id
+              Zi_1m = snow_params%i_1m
+              if (snow_params%l_2m) then
+                l_Zi_2m = snow_params%l_2m
+                Zi_2m = snow_params%i_2m
+              endif
+            else
+              call mphys_flag_error(incorrect_opt, 110)
+            endif
+          endif
+        endif
+        if (params_X%id .eq. snow_params%id .and.  params_Y%id .eq. rain_params%id) then
+          if (TdegK < 268.15 .and. l_g .and. l_srg) then
+            Zid = params_Z%id
+            Zi_1m = params_Z%i_1m
+            if (params_Z%l_2m) then
+              l_Zi_2m = params_Z%l_2m
+              Zi_2m = params_Z%i_2m
+            endif
+          else ! resulting hydrometeor is snow
+            if (pz) then
+              Zid = snow_params%id
+              Zi_1m = snow_params%i_1m
+              if (snow_params%l_2m) then
+                l_Zi_2m = snow_params%l_2m
+                Zi_2m = snow_params%i_2m
+              endif
+            else
+              call mphys_flag_error(incorrect_opt, 111)
+            endif
+          endif
+        endif
+        l_alternate_Z=params_X%id /=  Zid ! params_Z%id
+        select case (params_Y%id)
+        case(1_iwp) ! cloud liquid is collected
+          l_slow=.true. ! Y catagory falls slowly compared to X
+          select case (params_X%id)
+          case (3_iwp) !ice collects
+            iproc=i_iacw%id
+            Eff=0.0 !1.0  !PRF turn off ice collecting cloud drops - too small
+          case (4_iwp) !snow collects
+            iproc=i_sacw%id
+            Eff=0.5 !make assumption that collecting area is approx half of circle - similar to operational.
+          case (5_iwp) !graupel collects
+            iproc=i_gacw%id
+            Eff=1.0
+#ifdef CASIM_GPU_FAULT_GACW
+            Eff=Eff*(1.0_wp+1.0e-6_wp)   ! deliberate fault: gacw
+#endif
+          end select
+        case(2_iwp) ! rain is collected
+          l_slow=.false. ! Y catagory falls slowly compared to X
+          select case (params_X%id)
+          case (4_iwp) !snow collects
+            iproc=i_sacr%id
+            Eff=1.0
+          case (5_iwp) !graupel collects
+            iproc=i_gacr%id
+            Eff=1.0
+          end select
+        case(3_iwp)! cloud ice is collected
+          l_slow=.true. ! Y catagory falls slowly compared to X
+          select case (params_X%id)
+          case (2_iwp) !rain collects
+            iproc=i_raci%id
+            Eff=1.0          ! Rain collecting ice efficiency to make graupel =~0.5? Lew and Pruppacher 1983
+          case (4_iwp) !snow collects
+            iproc=i_saci%id
+            Eff = min(1.0_wp, 0.2*exp(0.08*TdegC))
+          case (5_iwp) !graupel collects
+            iproc=i_gaci%id
+            Eff = min(1.0_wp, 0.2*exp(0.08*TdegC))
+          end select
+        case(4_iwp) ! snow is collected
+          l_slow=.false. ! Y catagory falls slowly compared to X
+          select case (params_X%id)
+          case (5_iwp) !graupel collects
+            iproc=i_gacs%id
+            Eff = min(1.0_wp, 0.2*exp(0.08*TdegC))
+          end select
+        end select
+        if (params_X%l_2m) number_X=q(params_X%i_2m)  / cf_X
+        n0_X=dd(3*params_X%id-2)
+        mu_X=dd(3*params_X%id)
+        lam_X=dd(3*params_X%id-1)
+        if (l_slow) then  ! collected species is approximated to have zero fallspeed
+          dmass_Y=-Eff*sweepout(n0_X, lam_X, mu_X, params_X, rho)*mass_Y
+          dmass_Y=max(dmass_Y, -mass_Y/dt)
+          if (params_Y%l_2m) then
+            number_Y=q(params_Y%i_2m) / cf_Y
+            dnumber_Y=dmass_Y*number_Y/mass_Y
+          end if
+          if (l_alternate_Z) then ! We move resulting collision to another species.
+            if (params_Y%l_2m) then
+              number_Y=q(params_Y%i_2m)  / cf_Y
+            else
+              call mphys_flag_error(incorrect_opt, 112)
+            end if
+            dmass_X=-Eff*sweepout(n0_X, lam_X, mu_X, params_X, rho, mass_weight=.true.) * number_Y
+            dmass_X=max(dmass_X, -mass_X/dt)
+            dnumber_X=dnumber_Y !dmass_Y*number_X/mass_Y
+            dmass_Z=-1.0*(dmass_X + dmass_Y)
+            dnumber_Z=-1.0*dnumber_X
+          end if
+        else  ! both species have significant fall velocity
+          if (params_Y%l_2m) then
+            number_Y=q(params_Y%i_2m) / cf_Y
+          end if
+          n0_Y=dd(3*params_Y%id-2)
+          mu_Y=dd(3*params_Y%id)
+          lam_Y=dd(3*params_Y%id-1)
+          dmass_Y=-Eff*binary_collection(n0_X, lam_X, mu_X, n0_Y, lam_Y, mu_Y,&
+               params_X, params_Y, rho, mass_weight=.true.)
+          dmass_Y=max(dmass_Y, -mass_Y/dt)
+          if (params_Y%l_2m) then
+            dnumber_Y=-Eff*binary_collection(n0_X, lam_X, mu_X, n0_Y, lam_Y, &
+                 mu_Y, params_X, params_Y, rho)
+          end if
+          if (l_alternate_Z) then ! We move resulting collision to another species.
+            dmass_X=-Eff*binary_collection(n0_Y, lam_Y, mu_Y, n0_X, lam_X,   &
+                 mu_X, params_Y, params_X, rho, mass_weight=.true.)
+            dmass_X=max(dmass_X, -mass_X/dt)
+            dnumber_X=dnumber_Y
+            dmass_Z=-1.0*(dmass_X + dmass_Y)
+            dnumber_Z=-1.0*dnumber_X
+          end if
+        end if
+        if (-dmass_Y*dt >0.95*mass_Y .or. (params_Y%l_2m .and. -dnumber_Y*dt > 0.95*number_Y)) then
+          dmass_Y=-mass_Y/dt
+          dnumber_Y=-number_Y/dt
+        end if
+        if (l_alternate_Z .and. (-dmass_X*dt >0.95*mass_X .or.                                          &
+             (params_X%l_2m .and. -dnumber_X*dt > 0.95*number_X))) then
+          dmass_X=-mass_X/dt
+          dnumber_X=-number_X/dt
+          dmass_Z = -1.0*( dmass_X + dmass_Y )
+          dnumber_Z = -1.0*dnumber_X
+        end if
+        if (.not. l_alternate_Z) then
+          dmass_X=-dmass_Y
+          dnumber_X=0.0
+          dnumber_Z=0.0
+          dmass_Z=0.0
+        end if
+        if (((params_Y%id == cloud_params%id) .OR. (params_X%id == cloud_params%id)) &
+             .OR. ((params_Y%id == rain_params%id) .OR. (params_X%id == rain_params%id)) ) then
+          overlap_cf=min(1.0,max(0.0,mpof*min(cf_X, cf_Y) +  max(0.0,(1.0-mpof)*(cf_X+cf_Y-1.0))))
+        else
+          overlap_cf = min(cf_Y, cf_X)
+        endif
+        dmass_Y = dmass_Y * overlap_cf
+        dmass_X = dmass_X * overlap_cf
+        if (params_Y%l_2m) dnumber_Y = dnumber_Y * overlap_cf
+        if (params_X%l_2m) dnumber_X = dnumber_X * overlap_cf
+        if (l_alternate_Z) then
+          dmass_Z = dmass_Z * overlap_cf
+          if (params_Z%l_2m) dnumber_Z = dnumber_Z * overlap_cf
+        endif
+        CNT(23)
+        PRW(params_Y%i_1m, iproc)=dmass_Y
+        if (params_Y%l_2m) then
+          PRW(params_Y%i_2m, iproc)=dnumber_Y
+        end if
+        PRW(params_X%i_1m, iproc)=dmass_X
+        if (params_X%l_2m) then
+          PRW(params_X%i_2m, iproc)=dnumber_X
+        end if
+        if (l_alternate_Z) then
+          CNT(24)
+          PRW(Zi_1m, iproc)=dmass_Z
+          if (l_Zi_2m) then
+            PRW(Zi_2m, iproc)=dnumber_Z
+          end if
+        end if
+      end if
+    end if
+  end subroutine pt_i_iacc
+
+  !> wetgrowth (graupel_wetgrowth.F90), cf = 1, not l_kfsm, not l_gamma_online
+  subroutine pt_i_wetgrowth(k, c, lTcold, sig, q, dd, rho, TdegC, qws0)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: rho, TdegC, qws0
+    logical, intent(in) :: lTcold, sig
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    real(wp) :: qv, dmass, dnumber, mass, n0, lam, mu, V_x, pgacw, pgacr, pgaci, pgacs, Eff, sdryfac, idryfac, &
+         pgaci_dry, pgacs_dry, pgdry, pgwet, pgacsum, cf_graupel
+    integer :: ig
+    ig=graupel_params%id
+#ifndef CASIM_GPU_FAULT_ICE_SIG
+    if (.not. sig .and. lTcold) then
+#else
+    if (lTcold) then
+#endif
+      cf_graupel=1.0
+      mass=q(graupel_params%i_1m) / cf_graupel
+      if (mass > thresh_small(graupel_params%i_1m)) then
+        pgacw=pt_prr(k, c, graupel_params%i_1m, i_gacw%id)/cf_graupel !convert to ingraupel rates
+        pgacr=pt_prr(k, c, graupel_params%i_1m, i_gacr%id)/cf_graupel !convert to ingraupel rates
+        pgaci=pt_prr(k, c, graupel_params%i_1m, i_gaci%id)/cf_graupel !convert to ingraupel rates
+        pgacs=pt_prr(k, c, graupel_params%i_1m, i_gacs%id) /cf_graupel !convert to ingraupel rates
+        Eff=0.001
+        sdryfac=1.0_wp ! min(1.0_wp, 0.2*exp(0.08*TdegC(k))/Eff)
+        Eff=0.001
+        idryfac=1.0_wp !min(1.0_wp, 0.2*exp(0.08*TdegC(k))/Eff)
+        pgaci_dry=idryfac*pgaci
+        pgacs_dry=sdryfac*pgacs
+        pgdry=pgacw+pgacr+pgaci_dry+pgacs_dry
+        pgacsum=pgacw+pgacr+pgaci+pgacs
+        if (pgacsum > thresh_small(graupel_params%i_1m)) then
+          qv=q(i_qv)
+          mass=q(graupel_params%i_1m) / cf_graupel
+          n0=dd(3*ig-2)
+          mu=dd(3*ig)
+          lam=dd(3*ig-1)
+          call pt_ventilation(rho, V_x, n0, lam, mu, graupel_params)
+          pgwet=(910.0/graupel_params%density)**0.625*(Lv*Dv*(qws0-qv)- &
+               Ka*TdegC/rho)/(Lf+Cwater*TdegC)*V_x *cf_graupel ! grid mean
+          pgwet=pgwet+(pgaci+pgacs)*(1.0-Cice*TdegC/(Lf+Cwater*TdegC))
+          if (pgdry < pgwet .or. TdegC < T_hom_freeze) then ! Dry growth, so use recalculated gaci, gacs
+            if (pgaci + pgacs > 0.0) then
+              CNT(25)
+              dmass=pgacs_dry * cf_graupel !convert back to gridbox mean
+              PRW(graupel_params%i_1m, i_gacs%id)=dmass
+              PRW(snow_params%i_1m, i_gacs%id)=-dmass
+              if (snow_params%l_2m) then
+                dnumber=pt_prr(k, c, snow_params%i_2m, i_gacs%id)*sdryfac
+                PRW(snow_params%i_2m, i_gacs%id)=dnumber
+              end if
+              dmass=pgaci_dry * cf_graupel !convert back to gridbox mean
+              PRW(graupel_params%i_1m, i_gaci%id)=dmass
+              PRW(ice_params%i_1m, i_gaci%id)=-dmass
+              if (ice_params%l_2m) then
+                dnumber=pt_prr(k, c, ice_params%i_2m, i_gaci%id)*idryfac
+                PRW(ice_params%i_2m, i_gaci%id)=dnumber
+              end if
+            end if
+          else ! Wet growth mode so recalculate gacr, gshd
+            if (abs(pt_prr(k, c, graupel_params%i_1m, i_gacr%id)) > &
+                 thresh_small(graupel_params%i_1m)) then
+              dmass=(pgacr+pgwet-pgacsum) * cf_graupel !convert back to gridbox mean
+              if (dmass > 0.0) then
+                CNT(26)
+                PRW(graupel_params%i_1m, i_gacr%id)=dmass
+                PRW(rain_params%i_1m, i_gacr%id)=-dmass
+              else
+                CNT(27)
+                dmass=min(pgacw * cf_graupel, -1.0*dmass)
+                PRW(rain_params%i_1m, i_gshd%id)=dmass
+                if (rain_params%l_2m) then
+                  dnumber=dmass/(rain_params%c_x*DR_melt**3)
+                  PRW(rain_params%i_2m, i_gshd%id)=dnumber
+                end if
+              end if
+            end if
+          end if
+        end if
+      end if
+    endif
+  end subroutine pt_i_wetgrowth
+
+  !> ice_aggregation (aggregation.F90) for snow, not 3-moment
+  subroutine pt_i_sagg(k, c, dt, lTcold, q, dd, rho, TdegC)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, TdegC
+    logical, intent(in) :: lTcold
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    real(wp) :: dnumber, Eff, mass, gaussterm, n0, lam, mu
+    integer :: is
+    is=snow_params%id
+    if (lTcold) then
+      Eff=min(1.0_wp, 0.2*exp(0.08*TdegC))
+      Eff=MIN(1.0_wp, 0.1*exp(0.08*TdegC))
+      mass=q(snow_params%i_1m)
+      if (mass > thresh_small(snow_params%i_1m) .and. snow_params%l_2m) then ! if no significant ice, we don't bother
+        n0=dd(3*is-2)
+        mu=dd(3*is)
+        lam=dd(3*is-1)
+        n0=n0*(lam**(mu+1.0))/(GammaFunc(1.0+mu))
+        call gaussfunclookup(snow_params%id, gaussterm)
+        dnumber=-1.0*gaussterm * pi*0.125*                                &
+             (rho0/rho)**snow_params%g_x*snow_params%a_x*n0*n0*         &
+             Eff*lam**(-(4.0 + 2.0*mu + snow_params%b_x))
+        dnumber=-1.0 * q(i_ns) *                                 &
+             min( -dnumber*dt/q(i_ns), 0.5  )/dt
+        PRW(snow_params%i_2m, i_sagg%id)=dnumber
+      end if
+    end if
+  end subroutine pt_i_sagg
+
+  !> ice_breakup (breakup.F90) for snow
+  subroutine pt_i_sbrk(k, c, lTcold, q, dd)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    logical, intent(in) :: lTcold
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    real(wp) :: dnumber, num, mass, lam, mu, Dm
+    integer :: is
+    is=snow_params%id
+    if (lTcold) then
+      mass=q(snow_params%i_1m)
+      if (mass > thresh_small(snow_params%i_1m) .and. snow_params%l_2m) then ! if no existing ice, we don't bother
+        num=q(snow_params%i_2m)
+        mu=dd(3*is)
+        lam=dd(3*is-1)
+        Dm=(1.0 + snow_params%d_x + mu)/lam
+        if (Dm > DSbrk) then ! Mean size exceeds threshold
+          CNT(28)
+          dnumber=(Dm/DSbrk - 1.0)**snow_params%d_x * num / tau_sbrk
+          PRW(snow_params%i_2m, i_sbrk%id)=dnumber
+        end if
+      end if
+    end if
+  end subroutine pt_i_sbrk
+
+  !> hallet_mossop (ice_multiplication.F90), cf = 1, not l_rp2_casim
+  subroutine pt_i_hm(k, c, dt, TdegC)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, TdegC
+    real(wp) :: gacw, sacw, dnumber_s, dnumber_g, dmass_s, dmass_g, Eff, cf_snow, cf_graupel, cf_liquid, &
+         overlap_cfsnow, overlap_cfgraupel
+    if (.not. ice_params%l_2m) then
+      return
+    end if
+    if (TdegC < 0.0_wp) then
+      cf_snow=1.0
+      cf_graupel=1.0
+      cf_liquid=1.0
+      overlap_cfsnow=min(1.0,max(0.0,mpof*min(cf_liquid, cf_snow) +         &
+           max(0.0,(1.0-mpof)*(cf_liquid+cf_snow-1.0))))
+      overlap_cfgraupel=min(1.0,max(0.0,mpof*min(cf_liquid, cf_graupel) +   &
+           max(0.0,(1.0-mpof)*(cf_liquid+cf_graupel-1.0))))
+      Eff=1.0 - abs(TdegC + 5.0)/2.5 ! linear increase between -2.5/-7.5 and -5C
+      if (Eff > 0.0) then
+        sacw=0.0
+        gacw=0.0
+        if (snow_params%i_1m > 0) &
+             sacw=pt_prr(k, c, snow_params%i_1m, i_sacw%id)/overlap_cfsnow  !insnow process rate
+        if (graupel_params%i_1m > 0) &
+             gacw=pt_prr(k, c, graupel_params%i_1m, i_gacw%id)/overlap_cfgraupel ! ingraupel process rate
+        if ((sacw*overlap_cfsnow + gacw*overlap_cfgraupel)*dt > thresh_small(snow_params%i_1m)) then
+          CNT(29)
+          dnumber_g=dN_hallet_mossop * Eff * (gacw) ! Number of splinters from graupel
+          dnumber_s=dN_hallet_mossop * Eff * (sacw) ! Number of splinters from snow
+          dnumber_g=min(dnumber_g, 0.5*gacw/M0_hallet_mossop) ! don't remove more than 50% of rimed liquid
+          dnumber_s=min(dnumber_s, 0.5*sacw/M0_hallet_mossop) ! don't remove more than 50% of rimed liquid
+          dmass_g=dnumber_g * M0_hallet_mossop * overlap_cfgraupel  ! convert back to grid mean
+          dmass_s=dnumber_s * M0_hallet_mossop * overlap_cfsnow ! convert back to grid mean
+          dnumber_g=dnumber_g * overlap_cfgraupel  ! convert back to grid mean
+          dnumber_s=dnumber_s * overlap_cfsnow  ! convert back to grid mean
+          PRW(ice_params%i_1m, i_ihal%id)=dmass_g + dmass_s
+          PRW(ice_params%i_2m, i_ihal%id)=dnumber_g + dnumber_s
+          if (sacw > 0.0) then
+            PRW(snow_params%i_1m, i_ihal%id)=-dmass_s
+            PRW(snow_params%i_2m, i_ihal%id)=0.0
+          end if
+          if (gacw > 0.0) then
+            PRW(graupel_params%i_1m, i_ihal%id)=-dmass_g
+            PRW(graupel_params%i_2m, i_ihal%id)=0.0
+          end if
+        end if
+      end if
+    end if
+  end subroutine pt_i_hm
+
+  !> ihom_rain (homogeneous_freezing.F90), l_ziegler
+  subroutine pt_i_homr(k, c, dt, lTcold, sig, q, exner, rho)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, exner, rho
+    logical, intent(in) :: lTcold, sig
+    real(wp), intent(in) :: q(NQMAX)
+    real(wp) :: dmass, dnumber, th, qr, nr, Tc
+    real(wp), parameter :: A_bigg = 0.66, B_bigg = 100.0
+    logical :: l_condition
+    if (lTcold) then
+      th = q(i_th)
+      Tc = th*exner - 273.15
+      qr = q(i_qr)
+      if (rain_params%l_2m)then
+        nr = q(i_nr)
+      else
+        nr = 1000. ! PRAGMATIC SM HACK
+      end if
+#ifndef CASIM_GPU_FAULT_ICE_SIG
+      l_condition=(Tc < -4.0 .and. qr > thresh_small(i_qr) .and. .not. sig)
+#else
+      l_condition=(Tc < -4.0 .and. qr > thresh_small(i_qr))
+#endif
+      if (l_condition) then
+        CNT(30)
+        dnumber = B_bigg*(exp(-A_bigg*Tc)-1.0)*rho*qr/rain_params%density
+        dnumber = min(dnumber, nr/dt)
+        dmass = (qr/nr)*dnumber
+        if (dmass*dt >0.95*qr .or. dnumber*dt > 0.95*nr) then
+          dmass=qr/dt
+          dnumber=nr/dt
+        end if
+#ifdef CASIM_GPU_FAULT_HOMR
+        dmass=dmass*(1.0_wp+1.0e-6_wp)   ! deliberate fault: homr (gpl_21 group)
+#endif
+        PRW(i_qr, i_homr%id) = -dmass
+        PRW(i_qg, i_homr%id) = dmass
+        if (rain_params%l_2m) then
+          PRW(i_nr, i_homr%id) = -dnumber
+        end if
+        if (graupel_params%l_2m) then
+          PRW(i_ng, i_homr%id) = dnumber
+        end if
+      end if
+    end if
+  end subroutine pt_i_homr
+
+  !> ihom_droplets (homogeneous_freezing.F90), l_use_critical_w, not l_use_ni_limit
+  subroutine pt_i_homc(k, c, dt, lTcold, q, exner, rho, p, w)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, exner, rho, p, w
+    logical, intent(in) :: lTcold
+    real(wp), intent(in) :: q(NQMAX)
+    real(wp) :: dmass, dnumber, th, qv, ql, Tc, Tk, cap, rhoi, Ei, Ew, bm, Ai, B0, Bis, aw, dnumberi, &
+         ka, min_homog_ni, dniraw, d0_homog
+    logical :: l_use_critical_w, l_use_ni_limit, l_condition
+    l_use_critical_w = .True.
+    l_use_ni_limit = .False.
+    if (lTcold) then
+      th = q(i_th)
+      Tc = th*exner - 273.15
+      ql = q(i_ql)
+      l_condition=(Tc < T_hom_freeze .and. ql > thresh_tidy(i_ql))
+      if (l_condition) then
+        CNT(31)
+        dmass=min(ql, cp*(T_hom_freeze - Tc)/Lf)/dt
+        if (cloud_params%l_2m) then
+          dnumber=dmass*(q(i_nl))/ql
+          dnumberi=dnumber ! this will be overwritten if l_use_critical_W is used
+          if (l_use_ni_limit) then
+            dnumberi=min(dnumber, 1e2)
+            dmass=q(i_ql)*dnumberi/q(i_nl)
+          endif
+          if (l_use_critical_w) then
+            qv = q(i_qv)
+            Tk = th*exner
+            ka=((5.69+0.017*(Tk-273.15))*1e-5) * 418.6
+            cap=1.0 !assume spheres and radius used
+            rhoi=200.0
+            min_homog_ni=1e2 !kg-1
+            d0_homog=50e-6 !m
+            Ei=qisaturation(Tk,p/100.)*p/ &
+                 (qisaturation(Tk,p/100.)+0.62198) !vap press over ice [Pa]
+            Ew=qsaturation(Tk,p/100.)*p/ &
+                 (qsaturation(Tk,p/100.)+0.62198) !vap press over liq [Pa]
+            bm=1.0/(qv)+Lv*Lf/(cp*Rv*Tk**2)
+            Ai=1.0/(rhoi*Lf**2/(ka*Rv*Tk**2)+rhoi*Rv*Tk/(Ei*Dv))
+            B0=4.0*pi*cap*rhoi*Ai/rho
+            Bis=bm*B0*(Ew/Ei-1.0)
+            aw=g/(Rd*Tk)*(Lv*Rd/(cp*Rv*Tk)-1.0)
+            dnumberi=max(w,0.0)*(aw/Bis)/d0_homog  / dt  !convert to a rate
+            dniraw=dnumberi
+            dnumberi=min(dnumber*0.90, max(min_homog_ni, dnumberi))
+          endif
+        endif
+        PRW(i_ql, i_homc%id)=-dmass
+        PRW(i_qi, i_homc%id)=dmass
+        if (cloud_params%l_2m) then
+          PRW(i_nl, i_homc%id)=-dnumber
+          if (ice_params%l_2m) then
+            PRW(i_ni, i_homc%id)=dnumberi
+          end if
+        end if
+      end if
+    end if
+  end subroutine pt_i_homc
+
+  !> idep (ice_deposition.F90), cf = 1, not l_gamma_online, no aerosol, l_latenteffects false
+  subroutine pt_i_idep(k, c, dt, lTcold, params, q, dd, rho, p, exner, TdegK)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, p, exner, TdegK
+    logical, intent(in) :: lTcold
     type(hydro_params), intent(in) :: params
-    logical, intent(in) :: l_rain
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    integer :: iproc
+    real(wp) :: dmass, dnumber, th, qv, num, mass, qis, n0, lam, mu, V_x, AB, cf
+    if (lTcold) then
+      th=q(i_th)
+      qis = qisaturation(th*exner, p/100.0)
+      mass=q(params%i_1m)
+      qv=q(i_qv)
+      if (qv>qis) then
+        select case (params%id)
+        case (3_iwp) !ice
+          iproc=i_idep%id
+        case (4_iwp) !snow
+          iproc=i_sdep%id
+        case (5_iwp) !graupel
+          iproc=i_gdep%id
+        end select
+      else
+        select case (params%id)
+        case (3_iwp) !ice
+          iproc=i_isub%id
+        case (4_iwp) !snow
+          iproc=i_ssub%id
+        case (5_iwp) !graupel
+          iproc=i_gsub%id
+        end select
+      end if
+      cf=1.0_wp
+      if (mass > thresh_small(params%i_1m)) then ! if no existing ice, we don't grow/deplete it.
+        CNT(32)
+        if (params%l_2m) num=q(params%i_2m)
+        n0=dd(3*params%id-2)
+        mu=dd(3*params%id)
+        lam=dd(3*params%id-1)
+        call pt_ventilation(rho, V_x, n0, lam, mu, params)
+        AB=1.0/(Ls*Ls/(Rv*ka*TdegK*TdegK)*rho+1.0/(Dv*qis))
+        dmass=(qv/qis-1.0)*V_x*AB *cf ! grid mean
+#ifdef CASIM_GPU_FAULT_IDEP
+        if (params%id == ice_params%id) dmass=dmass*(1.0_wp+1.0e-6_wp)   ! deliberate fault: idep
+#endif
+        if (dmass > 0.0) dmass=min((qv-qis)/dt,dmass)
+        if (dmass < 0.0) dmass=max(-mass/dt,dmass)
+        if (params%l_2m) then
+          dnumber=0.0
+          if (dmass < 0.0) dnumber=dmass*num/mass
+        end if
+        if (-dmass*dt >0.98*mass .or. (params%l_2m .and.                     &
+             -dnumber*dt > 0.98*num)) then
+          dmass=-mass/dt
+          dnumber=-num/dt
+        end if
+        PRW(i_qv, iproc)=-dmass
+        PRW(params%i_1m, iproc)=dmass
+        if (params%l_2m) PRW(params%i_2m, iproc)=dnumber
+      end if
+    end if
+  end subroutine pt_i_idep
+
+  !> ensure_saturated (mphys_tidy.F90) on list il (pl_id/pl_on)
+  subroutine pt_i_ensat(k, c, lTcold, dt, q, p, exner, il)
+    !$acc routine seq
+    integer, intent(in) :: k, c, il
+    logical, intent(in) :: lTcold
+    real(wp), intent(in) :: dt, p, exner
+    real(wp), intent(in) :: q(NQMAX)
+    integer :: iproc, id, iq, s
+    real(wp) :: delta_scalable, ratio, delta_sat, th, qis
+    if (lTcold) then
+      delta_scalable=0.0
+      do iproc=1, pl_n(il)
+        if (pl_on(iproc, il)) then
+          id=pl_id(iproc, il)
+          delta_scalable=delta_scalable+pt_prr(k, c, i_qv, id)*dt
+        end if
+      end do
+      delta_scalable=abs(delta_scalable)
+      if (delta_scalable > spacing(delta_scalable)) then
+        th=q(i_th)
+        qis=qisaturation(th*exner, p/100.0)
+        delta_sat=abs(qis-q(i_qv))
+        if (delta_scalable > delta_sat) then
+          CNT(33)
+          ratio=delta_sat/delta_scalable
+#ifdef CASIM_GPU_FAULT_SAT_RATIO
+          ratio=ratio*(1.0_wp+1.0e-6_wp)   ! deliberate fault: ensure_saturated ratio
+#endif
+          do iproc=1, pl_n(il)
+            if (pl_on(iproc, il)) then
+              id=pl_id(iproc, il)
+              do iq = i_qstart, i_nstart-1
+                s=pslot(iq, id)
+                if (s > 0) ws_pr(k, c, s)=ws_pr(k, c, s)*ratio
+              enddo
+            end if
+          end do
+        end if
+      end if
+    end if
+  end subroutine pt_i_ensat
+
+  !> melting (ice_melting.F90), cf = 1, not l_gamma_online, no aerosol. acc_correction read from the slots (written
+  !! before this routine in the kernel order: iacc, wetgrowth)
+  subroutine pt_i_melt(k, c, dt, params, sig, q, dd, rho, TdegC, qws0)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, TdegC, qws0
+    logical, intent(in) :: sig
+    type(hydro_params), intent(in) :: params
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    integer :: iproc, iacw, iacr
+    logical :: acw_on, acr_on
+    real(wp) :: qv, dmass, dnumber, num, mass, m1, n0, lam, mu, V_x, acc_correction, cf
+    dmass=0.0
+    dnumber=0.0
+#ifndef CASIM_GPU_FAULT_ICE_SIG
+    if (.not. sig) then
+#else
+    if (.true.) then
+#endif
+      mass=q(params%i_1m)
+      if (mass > thresh_tidy(params%i_1m) .and. TdegC > 0.0) then
+        if (params%l_2m) num=q(params%i_2m)
+        if (params%id == ice_params%id) then ! instantaneous removal
+          CNT(34)
+          iproc=i_imlt%id
+          dmass=mass/dt
+          if (params%l_2m)then
+            dnumber=num/dt
+            PRW(ice_params%i_2m, iproc)=-dnumber
+            if (rain_params%l_2m) then
+              PRW(rain_params%i_2m, iproc)=dnumber
+            end if
+          end if
+          PRW(ice_params%i_1m, iproc)=-dmass
+          PRW(rain_params%i_1m, iproc)=dmass
+        else
+          if (params%id==snow_params%id) then
+            CNT(35)
+            iacw=i_sacw%id; acw_on=i_sacw%on
+            iacr=i_sacr%id; acr_on=i_sacr%on
+            iproc=i_smlt%id
+          else
+            CNT(36)
+            iacw=i_gacw%id; acw_on=i_gacw%on
+            iacr=i_gacr%id; acr_on=i_gacr%on
+            iproc=i_gmlt%id
+          end if
+          cf=1.0_wp
+          acc_correction=0.0
+          if (acw_on)acc_correction=pt_prr(k, c, params%i_1m, iacw)
+          if (acr_on)acc_correction=acc_correction + pt_prr(k, c, params%i_1m, iacr)
+          if (params%id==graupel_params%id .and. i_gshd%on) then
+            acc_correction=acc_correction + pt_prr(k, c, params%i_1m, i_gshd%id)
+          end if
+#ifdef CASIM_GPU_DEBUG
+          if (acc_correction /= 0.0_wp) print '(A,2I6,ES12.4)', 'CASIMPT_DBG melt acc_correction', k, c, acc_correction
+#endif
+          qv=q(i_qv)
+          m1=mass/params%c_x
+          if (params%l_2m) num=q(params%i_2m)
+          n0=dd(3*params%id-2)
+          mu=dd(3*params%id)
+          lam=dd(3*params%id-1)
+          call pt_ventilation(rho, V_x, n0, lam, mu, params)
+          dmass=(1.0/(rho*Lf))*(Ka*TdegC + Lv*Dv*rho*(qv - qws0)) * V_x&
+               + (Cwater*TdegC/Lf)*acc_correction
+          dmass=dmass*cf ! grid mean
+          dmass=max(dmass, ZERO_REAL_WP) ! ensure positive
+          dmass=min(dmass, mass/dt) ! ensure we don't remove too much
+          if (dmass*dt > 0.95*mass) then ! we're pretty much removing everything
+            dmass=mass/dt
+          end if
+          PRW(params%i_1m, iproc)=-dmass
+          PRW(rain_params%i_1m, iproc)=dmass
+          if (params%l_2m) then
+            dnumber=dmass*num/mass
+            PRW(params%i_2m, iproc)=-dnumber
+            PRW(rain_params%i_2m, iproc)=dnumber
+          end if
+        end if
+      end if
+    end if
+  end subroutine pt_i_melt
+
+  !> ensure_positive (mphys_tidy.F90) with scalable list ils and non-scalable list iln (0: none); not
+  !! l_rescale_on_number (a parameter, .false.)
+  subroutine pt_i_enpos(k, c, dt, q, params, ils, iln)
+    !$acc routine seq
+    integer, intent(in) :: k, c, ils, iln
+    real(wp), intent(in) :: dt
+    real(wp), intent(in) :: q(NQMAX)
+    type(hydro_params), intent(in) :: params
+    integer :: iproc, id, iq, i_1m, i_2m, s
     real(wp) :: delta_scalable, delta_nonscalable, ratio
-    integer :: i_1m, i_2m, iq
-    logical :: l_rescaled, on1, on2
+    logical :: l_rescaled
     i_1m=params%i_1m
-    i_2m=params%i_2m
-    on1=i_praut%on; on2=i_pracw%on
+    if (params%l_2m) i_2m=params%i_2m
     l_rescaled=.false.
     if (q(i_1m) > 0.0) then
       delta_scalable=0.0
       delta_nonscalable=0.0
-      if (l_rain) then
-        if (i_prevp%on) delta_scalable=delta_scalable+pr(i_1m, P_EVP)
-      else
-        if (on1) delta_scalable=delta_scalable+pr(i_1m, P_AUT)
-        if (on2) delta_scalable=delta_scalable+pr(i_1m, P_ACW)
-      end if
+      do iproc=1,pl_n(ils)
+        if (pl_on(iproc, ils)) then
+          id=pl_id(iproc, ils)
+          delta_scalable=delta_scalable+pt_prr(k, c, i_1m, id)
+        end if
+      end do
       delta_scalable=delta_scalable*dt
-      if (l_rain) then
-        if (on1) delta_nonscalable=delta_nonscalable+pr(i_1m, P_AUT)
-        if (on2) delta_nonscalable=delta_nonscalable+pr(i_1m, P_ACW)
+      if (iln > 0) then
+        do iproc=1, pl_n(iln)
+          if (pl_on(iproc, iln)) then
+            id=pl_id(iproc, iln)
+            delta_nonscalable=delta_nonscalable+pt_prr(k, c, i_1m, id)
+          end if
+        end do
       end if
       delta_nonscalable=delta_nonscalable*dt
       if (delta_scalable+delta_nonscalable+q(i_1m) < spacing(q(i_1m)) &
            .and. abs(delta_scalable) > epsilon(delta_scalable)) then
-        CNT(7+merge(1, 0, l_rain))
+        CNT(merge(37, merge(38, merge(39, 40, ils==6), ils==4), ils==3))
         ratio=-(q(i_1m)+delta_nonscalable)/delta_scalable
         if (ratio > 1.0) call mphys_flag_error(bad_values, 106)
-        if (l_rain) then
-          if (i_prevp%on) then
+        do iproc=1, pl_n(ils)
+          if (pl_on(iproc, ils)) then
+            id=pl_id(iproc, ils)
             do iq = i_qstart, i_nstart-1
-              pr(iq, P_EVP)=pr(iq, P_EVP)*ratio
+              s=pslot(iq, id)
+              if (s > 0) ws_pr(k, c, s)=ws_pr(k, c, s)*ratio
             enddo
           end if
-        else
-          if (on1) then
-            do iq = i_qstart, i_nstart-1
-              pr(iq, P_AUT)=pr(iq, P_AUT)*ratio
-            enddo
-          end if
-          if (on2) then
-            do iq = i_qstart, i_nstart-1
-              pr(iq, P_ACW)=pr(iq, P_ACW)*ratio
-            enddo
-          end if
-        end if
+        end do
         l_rescaled=.true.
       end if
       if (l_rescaled) then
         if (params%l_2m) then ! second moment
           delta_scalable=0.0
           delta_nonscalable=0.0
-          if (l_rain) then
-            if (i_prevp%on) delta_scalable=delta_scalable+pr(i_2m, P_EVP)
-          else
-            if (on1) delta_scalable=delta_scalable+pr(i_2m, P_AUT)
-            if (on2) delta_scalable=delta_scalable+pr(i_2m, P_ACW)
-          end if
+          do iproc=1,pl_n(ils)
+            if (pl_on(iproc, ils)) then
+              id=pl_id(iproc, ils)
+              delta_scalable=delta_scalable+pt_prr(k, c, i_2m, id)
+            end if
+          end do
           delta_scalable=delta_scalable*dt
           if (abs(delta_scalable) > epsilon(delta_scalable)) then
-            if (l_rain) then
-              if (on1) delta_nonscalable=delta_nonscalable+pr(i_2m, P_AUT)
-              if (on2) delta_nonscalable=delta_nonscalable+pr(i_2m, P_ACW)
+            if (iln > 0) then
+              do iproc=1, pl_n(iln)
+                if (pl_on(iproc, iln)) then
+                  id=pl_id(iproc, iln)
+                  delta_nonscalable=delta_nonscalable+pt_prr(k, c, i_2m, id)
+                end if
+              end do
             end if
             delta_nonscalable=delta_nonscalable*dt
             ratio=-(q(i_2m)+delta_nonscalable)/delta_scalable
-            if (l_rain) then
-              if (i_prevp%on) then
+            do iproc=1, pl_n(ils)
+              if (pl_on(iproc, ils)) then
+                id=pl_id(iproc, ils)
                 do iq = i_nstart, i_m3start-1
-                  pr(iq, P_EVP)=pr(iq, P_EVP)*ratio
+                  s=pslot(iq, id)
+                  if (s > 0) ws_pr(k, c, s)=ws_pr(k, c, s)*ratio
                 enddo
               end if
-            else
-              if (on1) then
-                do iq = i_nstart, i_m3start-1
-                  pr(iq, P_AUT)=pr(iq, P_AUT)*ratio
-                enddo
-              end if
-              if (on2) then
-                do iq = i_nstart, i_m3start-1
-                  pr(iq, P_ACW)=pr(iq, P_ACW)*ratio
-                enddo
-              end if
-            end if
+            end do
           end if
         end if
       end if
     end if
-  end subroutine pt_ensure_positive
+  end subroutine pt_i_enpos
 
-  !> condevp (condensation.F90), MONC parent, no diagnostic cloud scheme; activation iopt_act=0
-  !! (activation.F90: dnumber = max(0, fixed_cloud_number - cloud_number_work)/dt * cf_liquid)
-  subroutine pt_condevp(dt, p, exner, q, pc)
+  !> sum_procs (sum_procs.F90) of list il with the thermal exchange (ice: Lv and Ls terms), added to te
+  subroutine pt_i_sum(k, c, dst, exner, il, te)
     !$acc routine seq
-    real(wp), intent(in) :: dt, p, exner
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(inout) :: pc(NQW)
-    real(wp) :: th, qv, cloud_mass, cloud_number, qs, dqsdt, qsatfac, tau, dmass, dnumber
-    real(wp) :: cf_liquid, cloud_number_work, active
-    logical :: l_docloud
-    tau=dt
-    dnumber=0.0
-    cloud_mass=q(i_ql)
-    if (cloud_params%l_2m) cloud_number=q(i_nl)
-    th=q(i_th)
-    qv=q(i_qv)
-    qs=qsaturation(th*exner, p/100.0)
-    l_docloud=.true.
-    if (qs==0.0) l_docloud=.false.
-    if ((qv/qs > 1.0 - ss_small .or. cloud_mass > 0.0) .and. l_docloud) then
-      dqsdt=dqwsatdt(qs, th*exner)
-      qsatfac=1.0/(1.0 + Lv/Cp*dqsdt)
-      dmass=max(-cloud_mass, (qv-qs)*qsatfac )/dt
-      if (dmass > 0.0_wp) then ! condensation
-        if (dmass*dt + cloud_mass > ql_small) then ! is it worth bothering with?
-          CNT(19)
-          if (cloud_params%l_2m) then
-            ! activate(tau, cloud_mass, cloud_number, ...) with cfliq = cfrac = 1.0
-            cf_liquid=1.0_wp
-            cloud_number_work = cloud_number / cf_liquid
-            if (cloud_number .lt. 1.0e-6) then
-              cloud_number_work = 1.0e-6/cf_liquid
-            end if
-            active=fixed_cloud_number
-            dnumber=max(0.0_wp,(active-cloud_number_work))
-            dnumber=dnumber/tau * cf_liquid
-          end if
-        else
-          CNT(12)
-          dmass=0.0 ! not worth doing anything
-        end if
-      else  ! evaporation
-        if (cloud_mass > thresh_tidy(i_ql)) then ! anything significant to remove or just noise?
-          if (dmass*dt + cloud_mass < ql_small) then  ! Remove all cloud
-            CNT(11)
-            dmass=-cloud_mass/dt
-            if (cloud_params%l_2m) then
-              dnumber=-cloud_number/dt
-            end if
-          else ! Still some cloud will be left behind
-            dnumber=0.0 ! we assume no change in number during evap
-          end if
-        else  ! Nothing significant here to remove - the tidying routines will deal with this
-          dmass=0.0
-          dnumber=0.0
-        end if
-      end if
-      if (dmass /= 0.0_wp) then
-        pc(i_qv)=-dmass
-        pc(i_ql)=dmass
-        if (cloud_params%l_2m) then
-          pc(i_nl)=dnumber
-        end if
-      end if
-    end if
-  end subroutine pt_condevp
-
-  !> sedr_1M_2M (sedimentation.F90), the flux of level k (k < nz; 0 at nz) and the flux-out flag (q > thresh_small;
-  !! at nz the fluxin test of level nz-1). MONC parent (no l_sed_eulexp), not l_kfsm.
-  subroutine pt_sedflux(params, k, nz, q, rho, n0, lam, mu, flux_n1, flux_n2, l_fluxout, l_rain)
-    !$acc routine seq
-    type(hydro_params), intent(in) :: params
-    integer, intent(in) :: k, nz
-    real(wp), intent(in) :: rho, n0, lam, mu
-    real(wp), intent(in) :: q(NQW)
-    real(wp), intent(out) :: flux_n1, flux_n2
-    logical, intent(out) :: l_fluxout
-    logical, intent(in) :: l_rain
-    real :: a_x, b_x, f_x, c_x
-    real(wp) :: a2_x, f2_x, m1, m2, n1, n2, hydro_mass, u1r, u2r, u1r2, u2r2, Grho
-    flux_n1=0.0
-    flux_n2=0.0
-    n1=0.0
-    n2=0.0
-    m2=0.0
-    hydro_mass=q(params%i_1m)
-    if (params%l_2m) m2=q(params%i_2m)
-    l_fluxout = hydro_mass > thresh_small(params%i_1m)
-    if (k == nz) return
-    a_x=params%a_x
-    b_x=params%b_x
-    f_x=params%f_x
-    c_x=params%c_x
-    a2_x=params%a2_x
-    f2_x=params%f2_x
-    Grho=(rho0/rho)**params%g_x
-    if (l_fluxout) then
-      m1=(hydro_mass/c_x)
-      n1=m1*rho
-      n2=m2*rho
-      if (lam > 0.0_wp) then
-        u1r=a_x*Grho*(lam**(params%exp_1_mu_sp1)*(lam+f_x)**(-(params%exp_1_mu_sp1_bx)))     &
-            *(params%gam_1_mu_sp1_bx/params%gam_1_mu_sp1)
-        if (params%l_2m)     &
-            u2r=a_x*Grho*(lam**(params%exp_1_mu_sp2)*(lam+f_x)**(-(params%exp_1_mu_sp2_bx))) &
-                *(params%gam_1_mu_sp2_bx/params%gam_1_mu_sp2)
-        if (l_abelshipway .and. params%id==rain_params%id) then
-          u1r2=a2_x*Grho*(lam**(params%exp_1_mu_sp1)*(lam+f2_x)**(-(params%exp_1_mu_sp1_b2x)))   &
-               *(params%gam_1_mu_sp1_b2x/params%gam_1_mu_sp1)
-          u1r=u1r+u1r2
-          if (params%l_2m) then
-            u2r2=a2_x*Grho*(lam**(params%exp_1_mu_sp2)*(lam+f2_x)**(-(params%exp_1_mu_sp2_b2x))) &
-                 *(params%gam_1_mu_sp2_b2x/params%gam_1_mu_sp2)
-            u2r=u2r+u2r2
-          end if
-        endif
-        u1r=min(u1r,params%maxv)
-        if (params%id==cloud_params%id) then
-          if (l_sed_icecloud_as_1m)then
-            if (params%l_2m)u2r=u1r
-          else
-            if (params%l_2m)u2r=min(u2r,params%maxv)
-          end if
-        else
-          if (params%l_2m)u2r=min(u2r,params%maxv)
-        end if
-        if (params%id==rain_params%id .and. l_sed_rain_1m) then
-          if (params%l_2m)u2r=u1r
-        end if
-        u1r=max(u1r,0.0_wp)
-        if (params%l_2m)u2r=max(u2r,0.0_wp)
-      else
-        u1r=0.0_wp
-        if (params%l_2m)u2r=0.0_wp
-      endif
-      flux_n1=n1*u1r
-#ifdef CASIM_GPU_FAULT_RAIN_FLUX
-      if (l_rain) flux_n1=flux_n1*(1.0_wp+1.0e-6_wp)   ! deliberate fault: rain flux
+    integer, intent(in) :: k, c, il
+    real(wp), intent(in) :: dst, exner
+    real(wp), intent(inout) :: te(NQMAX)
+    real(wp) :: tt(NQMAX), rexner
+    integer :: iq, i
+    rexner=1.0/exner
+    do iq=1, NQMAX
+      tt(iq)=0.0_wp
+    end do
+    do i=1, pl_n(il)
+      do iq=1, NQMAX
+        tt(iq)=tt(iq)+pt_prr(k, c, iq, pl_id(i, il))*dst
+      end do
+    end do
+    tt(i_th)=(tt(i_ql)+tt(i_qr))*Lv/cp * rexner
+#ifndef CASIM_GPU_FAULT_ICE_LATENT
+    tt(i_th)=tt(i_th)+ &
+         (tt(i_qi)+tt(i_qs)+tt(i_qg))*Ls/cp *rexner
+#else
+    tt(i_th)=tt(i_th)+ &
+         (tt(i_qi)+tt(i_qs)+tt(i_qg))*(Ls*(1.0_wp+1.0e-6_wp))/cp *rexner   ! deliberate fault: Ls thermal term
 #endif
-      if (params%l_2m) flux_n2=n2*u2r
-    end if
-  end subroutine pt_sedflux
+    do iq=1, NQMAX
+      te(iq)=te(iq)+tt(iq)
+    end do
+  end subroutine pt_i_sum
 
-  !> sedr_1M_2M's tendency of level k (three-way branch) for cloud then rain, sum_procs (gpl_23, gpl_24), one
-  !! update_q with fixneg, dg psedl/psedr sums, the level-1 surface flux into precip_w
-  subroutine pt_sedapply(k, nz, dst, rho, dz, f1c, f1c1, f2c, f2c1, f1r, f1r1, f2r, f2r1, foc, foc1, for, for1, &
-       qm, q, te, dg_on, dg5, dg6, pwl, pwr)
+  !> Warm rate routine output (local pr of process id) into the slots
+  subroutine pt_i_store(k, c, id, pr)
     !$acc routine seq
-    integer, intent(in) :: k, nz
-    real(wp), intent(in) :: dst, rho, dz, f1c, f1c1, f2c, f2c1, f1r, f1r1, f2r, f2r1
-    real(wp), intent(in) :: qm(NQW)
-    logical, intent(in) :: foc, foc1, for, for1, dg_on
-    real(wp), intent(inout) :: q(NQW), te(NQW), dg5, dg6, pwl, pwr
-    real(wp) :: rdz_on_rho, p1, p2, tt
-    rdz_on_rho=1.0/(dz*rho)
-    if (sw_psedl) then
-      call pt_sedrate(k, nz, real(cloud_params%c_x), rdz_on_rho, f1c, f1c1, f2c, f2c1, foc, foc1, p1, p2)
-      tt=0.0_wp
-      tt=tt+p1*dst
-      te(i_ql)=te(i_ql)+tt
-      tt=0.0_wp
-      tt=tt+p2*dst
-      te(i_nl)=te(i_nl)+tt
-      if (dg_on) dg5=dg5+p1
-      if (k == 1) then
-        if (foc) then
-          pwl = pwl + f1c*real(cloud_params%c_x)
-        else
-          pwl = pwl + 0.0_wp
-        end if
+    integer, intent(in) :: k, c, id
+    real(wp), intent(in) :: pr(NQMAX)
+    integer :: iq
+    do iq=1, NQMAX
+      PRW(iq, id)=pr(iq)
+    end do
+  end subroutine pt_i_store
+
+  !> Warm rates of the ice substep (raut, racw, racr, revp: as pt_k2a / pt_k2e) into the slots; sig = l_sigevap
+  !! (evaporation.F90: dmass*dt/rain_mass > .8 where revp writes; pe(i_qv) = dmass, rain_mass = q(i_qr))
+  subroutine pt_i_warm(k, c, nz, dt, rho, p, exner, th_in, q, dd, sig)
+    !$acc routine seq
+    integer, intent(in) :: k, c, nz
+    real(wp), intent(in) :: dt, rho, p, exner, th_in
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    logical, intent(out) :: sig
+    real(wp) :: prl(NQMAX)
+    integer :: iq
+    do iq=1, NQMAX
+      prl(iq)=0.0_wp
+    end do
+    if (sw_praut) then
+      call pt_raut(dt, rho, q, prl)
+      call pt_i_store(k, c, i_praut%id, prl)
+      do iq=1, NQMAX
+        prl(iq)=0.0_wp
+      end do
+    end if
+    if (sw_pracw) then
+      call pt_racw(q, prl)
+      call pt_i_store(k, c, i_pracw%id, prl)
+      do iq=1, NQMAX
+        prl(iq)=0.0_wp
+      end do
+    end if
+    if (sw_pracr) then
+      call pt_racr(dt, rho, q, prl)
+      call pt_i_store(k, c, i_pracr%id, prl)
+    end if
+    sig=.false.
+    if (sw_prevp) then
+      call pt_k2e(k, nz, dt, rho, p, exner, th_in, q, dd(4), dd(5), dd(6), prl)
+      call pt_i_store(k, c, i_prevp%id, prl)
+      if (prl(i_qv)*dt/q(i_qr) > .8) sig=.true.
+      if (sig) then
+        CNT(48)
       end if
     end if
-    if (sw_psedr) then
-      call pt_sedrate(k, nz, real(rain_params%c_x), rdz_on_rho, f1r, f1r1, f2r, f2r1, for, for1, p1, p2)
-      tt=0.0_wp
-      tt=tt+p1*dst
-      te(i_qr)=te(i_qr)+tt
-      tt=0.0_wp
-      tt=tt+p2*dst
-      te(i_nr)=te(i_nr)+tt
-      if (dg_on) dg6=dg6+p1
-      if (k == 1) then
-        if (for) then
-          CNT(20)
-          pwr = pwr + f1r*real(rain_params%c_x)
-        else
-          pwr = pwr + 0.0_wp
-        end if
-      end if
-    end if
+  end subroutine pt_i_warm
+
+  !> Collection: iacc x9 in CASIM's order, ice_aggregation (snow), ice_breakup (snow)
+  subroutine pt_i_coll1(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC)   ! KI1 part 1
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, TdegK, TdegC
+    logical, intent(in) :: lTcold, sig
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    if (sw_piacw) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, ice_params, cloud_params, ice_params, &
+         .false.)
+    if (sw_psacw) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, snow_params, cloud_params, &
+         snow_params, .false.)
+    if (sw_psaci) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, snow_params, ice_params, snow_params, &
+         .false.)
+  end subroutine pt_i_coll1
+
+  subroutine pt_i_coll2(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC)   ! KI1 part 2
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, TdegK, TdegC
+    logical, intent(in) :: lTcold, sig
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    if (sw_praci) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, rain_params, ice_params, &
+         graupel_params, .true.)
+    if (sw_psacr) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, snow_params, rain_params, &
+         graupel_params, .true.)
+  end subroutine pt_i_coll2
+
+  subroutine pt_i_coll3(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC)   ! KI1 part 3
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, TdegK, TdegC
+    logical, intent(in) :: lTcold, sig
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    if (sw_pgacw) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, graupel_params, cloud_params, &
+         graupel_params, .false.)
+    if (sw_pgacr) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, graupel_params, rain_params, &
+         graupel_params, .false.)
+    if (sw_pgaci) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, graupel_params, ice_params, &
+         graupel_params, .false.)
+    if (sw_pgacs) call pt_i_iacc(k, c, dt, lTcold, sig, q, dd, rho, TdegK, TdegC, graupel_params, snow_params, &
+         graupel_params, .false.)
+    if (sw_psagg) call pt_i_sagg(k, c, dt, lTcold, q, dd, rho, TdegC)
+    if (sw_psbrk) call pt_i_sbrk(k, c, lTcold, q, dd)
+  end subroutine pt_i_coll3
+
+  !> After collection: wetgrowth (rewrites gac*), hallet_mossop (reads sacw, gacw), inuc, saut, ihom_rain,
+  !! ihom_droplets, idep x3, ensure_saturated (gpl_1, gpl_2: dep/sub only), melting x3 (reads acw, acr, gshd).
+  !! Each routine writes its own slots, so this order gives CASIM's values.
+  subroutine pt_i_thermo(k, c, dt, lTcold, sig, q, dd, rho, p, exner, TdegK, TdegC, qws0, w)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, rho, p, exner, TdegK, TdegC, qws0, w
+    logical, intent(in) :: lTcold, sig
+    real(wp), intent(in) :: q(NQMAX), dd(15)
+    call pt_i_wetgrowth(k, c, lTcold, sig, q, dd, rho, TdegC, qws0)
+    if (sw_pihal) call pt_i_hm(k, c, dt, TdegC)
+    if (sw_pinuc) call pt_i_inuc(k, c, dt, lTcold, q, rho, p, exner)
+    if (sw_psaut) call pt_i_saut(k, c, dt, lTcold, q, dd)
+    if (sw_phomr) call pt_i_homr(k, c, dt, lTcold, sig, q, exner, rho)
+    if (sw_phomc) call pt_i_homc(k, c, dt, lTcold, q, exner, rho, p, w)
+    if (sw_pidep) call pt_i_idep(k, c, dt, lTcold, ice_params, q, dd, rho, p, exner, TdegK)
+    if (sw_psdep) call pt_i_idep(k, c, dt, lTcold, snow_params, q, dd, rho, p, exner, TdegK)
+    if (sw_pgdep) call pt_i_idep(k, c, dt, lTcold, graupel_params, q, dd, rho, p, exner, TdegK)
+    if (l_idep) call pt_i_ensat(k, c, lTcold, dt, q, p, exner, 1)
+    if (l_isub) call pt_i_ensat(k, c, lTcold, dt, q, p, exner, 2)
+    if (sw_psmlt) call pt_i_melt(k, c, dt, snow_params, sig, q, dd, rho, TdegC, qws0)
+    if (sw_pgmlt) call pt_i_melt(k, c, dt, graupel_params, sig, q, dd, rho, TdegC, qws0)
+    if (sw_pimlt) call pt_i_melt(k, c, dt, ice_params, sig, q, dd, rho, TdegC, qws0)
+  end subroutine pt_i_thermo
+
+  !> ensure_positive pos1-4, sum_procs gpl_18, gpl_19, gpl_21, update_q (fixneg); dg 1-3 (column_dg_gather 0)
+  subroutine pt_i_sums(k, c, dt, exner, q, qm, te, dg_on, dg1, dg2, dg3)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(in) :: dt, exner
+    real(wp), intent(in) :: qm(NQMAX)
+    real(wp), intent(inout) :: q(NQMAX), te(NQMAX)
+    logical, intent(in) :: dg_on
+    real(wp), intent(inout) :: dg1, dg2, dg3
+    if (l_pos1) call pt_i_enpos(k, c, dt, q, cloud_params, 3, 0)
+    if (l_pos2) call pt_i_enpos(k, c, dt, q, ice_params, 4, 5)
+    if (l_pos3) call pt_i_enpos(k, c, dt, q, rain_params, 6, 7)
+    if (l_pos4) call pt_i_enpos(k, c, dt, q, snow_params, 8, 9)
+    call pt_i_sum(k, c, dt, exner, 10, te)
+    call pt_i_sum(k, c, dt, exner, 11, te)
+    call pt_i_sum(k, c, dt, exner, 12, te)
     call pt_update_q(qm, q, te, .true.)
-  end subroutine pt_sedapply
-
-  subroutine pt_sedrate(k, nz, c_x, rdz_on_rho, f1, f1up, f2, f2up, l_fluxout, l_fluxin, p1, p2)
-    !$acc routine seq
-    integer, intent(in) :: k, nz
-    real, intent(in) :: c_x
-    real(wp), intent(in) :: rdz_on_rho, f1, f1up, f2, f2up
-    logical, intent(in) :: l_fluxout, l_fluxin
-    real(wp), intent(out) :: p1, p2
-    real(wp) :: dn1, dn2
-    p1=0.0_wp; p2=0.0_wp
-    if (k == nz) return   ! procs of level nz are never written
-    dn1=0.0
-    dn2=0.0
-    if (l_fluxout) then
-      dn1=(f1up-f1)*rdz_on_rho
-      dn2=(f2up-f2)*rdz_on_rho
-    else if (l_fluxin) then
-      CNT(15)
-      dn1=f1up*rdz_on_rho
-      dn2=f2up*rdz_on_rho
+    if (dg_on) then
+      dg1=0.0_wp; dg2=0.0_wp; dg3=0.0_wp
+      if (sw_praut) dg1=pt_prr(k, c, rain_params%i_1m, i_praut%id)
+      if (sw_pracw) dg2=pt_prr(k, c, rain_params%i_1m, i_pracw%id)
+      if (sw_prevp) dg3=-1.0 * pt_prr(k, c, rain_params%i_1m, i_prevp%id)
     end if
-    p1=c_x*dn1
-    p2=dn2
-  end subroutine pt_sedrate
+  end subroutine pt_i_sums
 
-  !> qtidy (mphys_tidy.F90) with i_tidy2, l_negonly=l_tidy_negonly, its sum (gpl_28, no thermal) and update_q
-  !! (no fixneg)
-  subroutine pt_qtidy(dt, exner, q, qm, te)
+  !> Queries of the 5 species (q numbers may be rewritten) and their sedimentation fluxes into ws_f / ws_fo
+  subroutine pt_i_qflux(k, c, nz, q, rho)
+    !$acc routine seq
+    integer, intent(in) :: k, c, nz
+    real(wp), intent(in) :: rho
+    real(wp), intent(inout) :: q(NQMAX)
+    real(wp) :: dd(15)
+    call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+    call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+    call pt_query(ice_params, q, dd(7), dd(8), dd(9))
+    call pt_query(snow_params, q, dd(10), dd(11), dd(12))
+    call pt_query(graupel_params, q, dd(13), dd(14), dd(15))
+    call pt_sedflux(cloud_params, k, nz, q, rho, dd(1), dd(2), dd(3), ws_f(k,c,1), ws_f(k,c,2), ws_fo(k,c,1), .false.)
+    call pt_sedflux(rain_params, k, nz, q, rho, dd(4), dd(5), dd(6), ws_f(k,c,3), ws_f(k,c,4), ws_fo(k,c,2), .true.)
+    call pt_sedflux(ice_params, k, nz, q, rho, dd(7), dd(8), dd(9), ws_f(k,c,5), ws_f(k,c,6), ws_fo(k,c,3), .false.)
+    call pt_sedflux(snow_params, k, nz, q, rho, dd(10), dd(11), dd(12), ws_f(k,c,7), ws_f(k,c,8), ws_fo(k,c,4), .false.)
+    call pt_sedflux(graupel_params, k, nz, q, rho, dd(13), dd(14), dd(15), ws_f(k,c,9), ws_f(k,c,10), ws_fo(k,c,5), &
+         .false.)
+  end subroutine pt_i_qflux
+
+  !> sedr_1M_2M's tendency of level k for the 5 species in CASIM's order (cloud, rain, ice, snow, graupel), each with
+  !! its own sum (gpl_23-27), then one update_q with fixneg; dg psedl/psedr; level-1 fluxes into pw(1:5)
+  !> col_dg 9-28 at a point where nothing ran (all procs 0): -1.0 * procs (= -0) for the sublimation slots, as
+  !! column_dg_gather
+  subroutine pt_i_dg_reset(d)
+    !$acc routine seq
+    real(wp), intent(out) :: d(9:28)
+    real(wp) :: pz
+    integer :: i
+    pz=0.0_wp
+    do i=9, 28
+      d(i)=0.0_wp
+    end do
+    d(13)=-1.0 * pz; d(21)=-1.0 * pz; d(27)=-1.0 * pz
+  end subroutine pt_i_dg_reset
+
+  !> col_dg 9-28 from the rate slots (column_dg_gather, ncall 0); sedimentation slots 15, 23, 28 are 0 here
+  subroutine pt_i_dg_rates(k, c, d)
+    !$acc routine seq
+    integer, intent(in) :: k, c
+    real(wp), intent(out) :: d(9:28)
+    d(9)=pt_prr(k, c, i_qi, i_homc%id)
+    d(10)=pt_prr(k, c, i_qi, i_inuc%id)
+    d(11)=pt_prr(k, c, i_qi, i_idep%id)
+    d(12)=pt_prr(k, c, i_qi, i_iacw%id)
+    d(13)=-1.0 * pt_prr(k, c, i_qi, i_isub%id)
+    d(14)=pt_prr(k, c, i_qr, i_imlt%id)
+    d(15)=0.0_wp
+    d(16)=pt_prr(k, c, i_qr, i_smlt%id)
+    d(17)=pt_prr(k, c, i_qs, i_saut%id)
+    d(18)=pt_prr(k, c, i_qs, i_saci%id)
+    d(19)=pt_prr(k, c, i_qs, i_sacw%id)
+    d(20)=pt_prr(k, c, i_qs, i_sacr%id)
+    d(21)=-1.0 * pt_prr(k, c, i_qs, i_ssub%id)
+    d(22)=pt_prr(k, c, i_qs, i_sdep%id)
+    d(23)=0.0_wp
+    d(24)=pt_prr(k, c, i_qg, i_gacw%id)
+    d(25)=pt_prr(k, c, i_qg, i_gacs%id)
+    d(26)=pt_prr(k, c, i_qr, i_gmlt%id)
+    d(27)=-1.0 * pt_prr(k, c, i_qg, i_gsub%id)
+    d(28)=0.0_wp
+  end subroutine pt_i_dg_rates
+
+  subroutine pt_i_sedapply(k, c, nz, dst, rho, dz, qm, q, te, dg_on, dg5, dg6, dg15, dg23, dg28, pw)
+    !$acc routine seq
+    integer, intent(in) :: k, c, nz
+    real(wp), intent(in) :: dst, rho, dz
+    real(wp), intent(in) :: qm(NQMAX)
+    logical, intent(in) :: dg_on
+    real(wp), intent(inout) :: q(NQMAX), te(NQMAX), dg5, dg6, dg15, dg23, dg28, pw(5)
+    real(wp) :: rdz_on_rho
+    rdz_on_rho=1.0/(dz*rho)
+    if (sw_psedl) call pt_i_sed1(k, c, nz, cloud_params, dst, rdz_on_rho, te, dg_on, dg5, pw(1))
+    if (sw_psedr) call pt_i_sed1(k, c, nz, rain_params, dst, rdz_on_rho, te, dg_on, dg6, pw(2))
+    if (sw_psedi) call pt_i_sed1(k, c, nz, ice_params, dst, rdz_on_rho, te, dg_on, dg15, pw(3))
+    if (sw_pseds) call pt_i_sed1(k, c, nz, snow_params, dst, rdz_on_rho, te, dg_on, dg23, pw(4))
+    if (sw_psedg) call pt_i_sed1(k, c, nz, graupel_params, dst, rdz_on_rho, te, dg_on, dg28, pw(5))
+    call pt_update_q(qm, q, te, .true.)
+  end subroutine pt_i_sedapply
+
+  subroutine pt_i_sed1(k, c, nz, params, dst, rdz_on_rho, te, dg_on, dgv, pwv)
+    !$acc routine seq
+    integer, intent(in) :: k, c, nz
+    type(hydro_params), intent(in) :: params
+    real(wp), intent(in) :: dst, rdz_on_rho
+    real(wp), intent(inout) :: te(NQMAX), dgv, pwv
+    logical, intent(in) :: dg_on
+    real(wp) :: p1, p2, tt
+    integer :: s, kp
+    s=params%id
+    kp=min(k+1, nz)
+    call pt_sedrate(k, nz, real(params%c_x), rdz_on_rho, ws_f(k,c,2*s-1), ws_f(kp,c,2*s-1), ws_f(k,c,2*s), &
+         ws_f(kp,c,2*s), ws_fo(k,c,s), ws_fo(kp,c,s), p1, p2)
+    tt=0.0_wp
+    tt=tt+p1*dst
+    te(params%i_1m)=te(params%i_1m)+tt
+    tt=0.0_wp
+    tt=tt+p2*dst
+    te(params%i_2m)=te(params%i_2m)+tt
+    if (dg_on) dgv=dgv+p1
+    if (k == 1) then
+      if (ws_fo(k,c,s)) then
+        pwv = pwv + ws_f(k,c,2*s-1)*real(params%c_x)
+      else
+        pwv = pwv + 0.0_wp
+      end if
+    end if
+  end subroutine pt_i_sed1
+
+  !> tidy_qin (mphys_tidy.F90), the ice part (resets of qi, qs, qg from their own fields; applied after ql, qr)
+  subroutine pt_i_tidy_qin(q, exner)
+    !$acc routine seq
+    real(wp), intent(inout) :: q(NQMAX)
+    real(wp), intent(in) :: exner
+    logical :: qi_reset, ni_reset, qs_reset, ns_reset, qg_reset, ng_reset
+    ni_reset=.false.
+    ns_reset=.false.
+    ng_reset=.false.
+    qi_reset=q(i_qi) < 0.0 .or. (q(i_qi) < thresh_tidy(i_qi) .and. q(i_qi) > 0.0)
+    if (l_2mi) then
+      ni_reset=q(i_ni) < 0.0 .or. (q(i_ni) < thresh_tidy(i_ni) .and. q(i_ni) > 0.0) .or. &
+           (q(i_ni) > 0.0 .and. q(i_qi) <= 0.0)
+      qi_reset=qi_reset .or. (q(i_qi) > 0.0 .and. q(i_ni) <= 0.0)
+    end if
+    qs_reset=q(i_qs) < 0.0 .or. (q(i_qs) < thresh_tidy(i_qs) .and. q(i_qs) > 0.0)
+    if (l_2ms) then
+      ns_reset=q(i_ns) < 0.0 .or. (q(i_ns) < thresh_tidy(i_ns) .and. q(i_ns) > 0.0) .or. &
+           (q(i_ns) > 0.0 .and. q(i_qs) <= 0.0)
+      qs_reset=qs_reset .or. (q(i_qs) > 0.0 .and. q(i_ns) <= 0.0)
+    end if
+    qg_reset=q(i_qg) < 0.0 .or. (q(i_qg) < thresh_tidy(i_qg) .and. q(i_qg) > 0.0)
+    if (l_2mg) then
+      ng_reset=q(i_ng) < 0.0 .or. (q(i_ng) < thresh_tidy(i_ng) .and. q(i_ng) > 0.0) .or. &
+           (q(i_ng) > 0.0 .and. q(i_qg) <= 0.0)
+      qg_reset=qg_reset .or. (q(i_qg) > 0.0 .and. q(i_ng) <= 0.0)
+    end if
+    if (qi_reset .or. ni_reset) then
+      CNT(49)
+      if (l_tidy_conserve_E) q(i_th)=q(i_th)-Ls/cp*q(i_qi)/exner
+      if (l_tidy_conserve_q) q(i_qv)=q(i_qv)+q(i_qi)
+      q(i_qi)=0.0
+      if (l_2mi) then
+        q(i_ni)=0.0
+      end if
+    end if
+    if (qs_reset .or. ns_reset) then
+      CNT(50)
+      if (l_tidy_conserve_E) q(i_th)=q(i_th)-Ls/cp*q(i_qs)/exner
+      if (l_tidy_conserve_q) q(i_qv)=q(i_qv)+q(i_qs)
+      q(i_qs)=0.0
+      if (l_2ms) then
+        q(i_ns)=0.0
+      end if
+    end if
+    if (qg_reset .or. ng_reset) then
+      CNT(51)
+      if (l_tidy_conserve_E) q(i_th)=q(i_th)-Ls/cp*q(i_qg)/exner
+      if (l_tidy_conserve_q) q(i_qv)=q(i_qv)+q(i_qg)
+      q(i_qg)=0.0
+      if (l_2mg) then
+        q(i_ng)=0.0
+      end if
+    end if
+  end subroutine pt_i_tidy_qin
+
+  !> qtidy (mphys_tidy.F90), the ice part: resets of qi, qs, qg into pt (after ql and qr, as there)
+  subroutine pt_i_qtidy(dt, exner, q, l_qsig, l_qsneg, pt)
     !$acc routine seq
     real(wp), intent(in) :: dt, exner
-    real(wp), intent(in) :: qm(NQW)
-    real(wp), intent(inout) :: q(NQW), te(NQW)
-    real(wp) :: pt(NQW), dmass, dnumber, thresh, tt
-    logical :: l_qsig(NQW), l_qsneg(NQW), l_qpos, l_qsmall, ql_reset, nl_reset, qr_reset, nr_reset
-    integer :: iq
-    do iq=1, NQW
-      pt(iq)=0.0_wp
-      if (l_tidy_negonly) then
-        thresh=0.0
-      else
-        thresh=thresh_tidy(iq)
-      end if
-      l_qsig(iq)=q(iq) > thresh
-      l_qpos=q(iq) > 0.0
-      l_qsmall = (.not. l_qsig(iq)) .and. l_qpos
-      l_qsneg(iq)=q(iq) < 0.0 .or. l_qsmall
-    end do
-    nl_reset=.false.
-    nr_reset=.false.
-    ql_reset=l_qsneg(i_ql)
-    if (l_2mc) then
-      nl_reset=l_qsneg(i_nl) .or. (l_qsig(i_nl) .and. ql_reset)
-      ql_reset=ql_reset .or. (l_qsig(i_ql) .and. nl_reset)
+    real(wp), intent(in) :: q(NQMAX)
+    logical, intent(in) :: l_qsig(NQMAX), l_qsneg(NQMAX)
+    real(wp), intent(inout) :: pt(NQMAX)
+    logical :: qi_reset, ni_reset, qs_reset, ns_reset, qg_reset, ng_reset
+    real(wp) :: dmass, dnumber
+    ni_reset=.false.
+    ns_reset=.false.
+    ng_reset=.false.
+    qi_reset=l_qsneg(i_qi)
+    if (l_2mi) then
+      ni_reset=l_qsneg(i_ni) .or. (l_qsig(i_ni) .and. qi_reset)
+      qi_reset=qi_reset .or. (l_qsig(i_qi) .and. ni_reset)
     end if
-    qr_reset=l_qsneg(i_qr)
-    if (l_2mr) then
-      nr_reset=l_qsneg(i_nr) .or. (l_qsig(i_nr) .and. qr_reset)
-      qr_reset=qr_reset .or. (l_qsig(i_qr) .and. nr_reset)
+    qs_reset=l_qsneg(i_qs)
+    if (l_2ms) then
+      ns_reset=l_qsneg(i_ns) .or. (l_qsig(i_ns) .and. qs_reset)
+      qs_reset=qs_reset .or. (l_qsig(i_qs) .and. ns_reset)
     end if
-    nl_reset=ql_reset .and. l_qsig(i_nl)
-    nr_reset=nr_reset .and. l_qsig(i_nr)
-    if (ql_reset .or. nl_reset) then
-      CNT(16)
-      dmass=q(i_ql)/dt
-      pt(i_ql)=-dmass
-      if (l_tidy_conserve_q)pt(i_qv)=dmass
-      if (l_tidy_conserve_E)pt(i_th)=-Lv*dmass/cp/exner
-      if (l_2mc) then
-        dnumber=q(i_nl)/dt
-        pt(i_nl)=-dnumber
+    qg_reset=l_qsneg(i_qg)
+    if (l_2mg) then
+      ng_reset=l_qsneg(i_ng) .or. (l_qsig(i_ng) .and. qg_reset)
+      qg_reset=qg_reset .or. (l_qsig(i_qg) .and. ng_reset)
+    end if
+    ni_reset=qi_reset .and. l_qsig(i_ni)
+    ns_reset=ns_reset .and. l_qsig(i_ns)
+    ng_reset=ng_reset .and. l_qsig(i_ng)
+    if (qi_reset .or. ni_reset) then
+      CNT(41)
+      dmass=q(i_qi)/dt
+      pt(i_qi)=-dmass
+      if (l_tidy_conserve_q) pt(i_qv)=           &
+           pt(i_qv)+dmass
+      if (l_tidy_conserve_E) pt(i_th)=           &
+           pt(i_th)-Ls*dmass/cp/exner
+      if (l_2mi) then
+        dnumber=q(i_ni)/dt
+        pt(i_ni)=-dnumber
       end if
     end if
-    if (qr_reset .or. nr_reset) then
-      CNT(17)
-      dmass=q(i_qr)/dt
-      pt(i_qr)=-dmass
-      if (l_tidy_conserve_q) pt(i_qv)=             &
-                                   pt(i_qv) + dmass
-      if (l_tidy_conserve_E) pt(i_th)=             &
-          pt(i_th) - Lv*dmass/cp/exner
-      if (l_2mr) then
-        dnumber=q(i_nr)/dt
-        pt(i_nr)=-dnumber
+    if (qs_reset .or. ns_reset) then
+      CNT(42)
+      dmass=q(i_qs)/dt
+      pt(i_qs)=-dmass
+      if (l_tidy_conserve_q) pt(i_qv)=           &
+           pt(i_qv)+dmass
+      if (l_tidy_conserve_E) pt(i_th)=           &
+           pt(i_th)-Ls*dmass/cp/exner
+      if (l_2ms) then
+        dnumber=q(i_ns)/dt
+        pt(i_ns)=-dnumber
       end if
     end if
-#ifdef CASIM_GPU_DEBUG
-    if (.not. all(abs(pt) < huge(1.0_wp)) .or. .not. all(abs(te) < huge(1.0_wp))) print '(A,L2,L2,6ES12.4,/,6ES12.4,/,6ES12.4,/,2ES12.4)', &
-         'CASIMPT_DBG qtidy', ql_reset, qr_reset, pt, q, te, dt, exner
-#endif
-    do iq=1, NQW
-      tt=0.0_wp
-      tt=tt+pt(iq)*dt
-      te(iq)=te(iq)+tt
-    end do
-    call pt_update_q(qm, q, te, .false.)
-  end subroutine pt_qtidy
+    if (qg_reset .or. ng_reset) then
+      CNT(43)
+      dmass=q(i_qg)/dt
+      pt(i_qg)=-dmass
+      if (l_tidy_conserve_q)pt(i_qv)=            &
+           pt(i_qv)+dmass
+      if (l_tidy_conserve_E)pt(i_th)=            &
+           pt(i_th)-Ls*dmass/cp/exner
+      if (l_2mg) then
+        dnumber=q(i_ng)/dt
+        pt(i_ng)=-dnumber
+      end if
+    end if
+  end subroutine pt_i_qtidy
 
 end module casim_warm_pt

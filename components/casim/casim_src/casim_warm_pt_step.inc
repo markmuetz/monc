@@ -1,0 +1,743 @@
+! [CASIM_PT_NQ] Included twice by casim_warm_pt.F90 (CASIM_PT_NQ = 12 ice, 6 warm); do not compile on its own.
+! A new shared routine must be added to the #define rename list in casim_warm_pt.F90; a new ice-only routine must
+! not be called from shared code (it would compile into the warm copy with 12-slot dummies).
+  subroutine CASIM_PT_STEP_NAME(nz, nc, ncd, nm, nq, dt, m_rho, m_p, m_exner, m_dz, q_in, dq, w_in, tend, surf, dg_on, &
+       dg, mask_mode, ws_nan, count_act, nact)
+    integer, intent(in) :: nz, nc, ncd, nm, nq, mask_mode   ! ncd: declared column extent of the arrays (>= nc); nq from init
+    real(wp), intent(in) :: dt
+    real(wp), intent(in) :: m_rho(nz, nm), m_p(nz, nm), m_exner(nz, nm), m_dz(nz, nm)
+    real(wp), intent(in) :: q_in(nz, ncd, nq), dq(nz, ncd, nq), w_in(nz, ncd)   ! w: ice only (ihom_droplets)
+    real(wp), intent(inout) :: tend(nz, ncd, nq), surf(ncd, 4)   ! surf(:,3:4): ice only, see above
+    logical, intent(in) :: dg_on, ws_nan, count_act
+    real(wp), intent(inout) :: dg(nz, ncd, pt_ndg)
+    integer, intent(out) :: nact
+    integer :: nsubsteps, nsubseds, n, nsed, c, k, iq, mc, na
+    ! CASIM_PT_ACTUALS: every scalar actual of a procedure call inside a kernel is a loop index, an array element, a
+    ! constant or a loop-private variable (stl, sdl, keep1, dgl, nzl, dgo, mml). Three nvfortran 25.7 defects:
+    ! (1) -acc=multicore passes a local of this routine by reference into a called procedure as 0 (firstprivate does
+    ! not help); (2) the -O2 inliner loses VALUE dummies of an inlined routine that passes them on in a call, so the
+    ! pt_* routines must not use VALUE dummies either; (3) -acc=multicore passes a DUMMY of this routine that is used
+    ! directly in one parallel region and passed to a procedure in another as an uninitialised temporary (dg_on: all
+    ! dg zero). Do not "simplify" the loop-private copies away or add VALUE.
+    ! CASIM_PT_SCHEDULE: every point loop says "gang vector collapse(2)" explicitly. Without it nvfortran 25.7 makes the
+    ! collapsed loop gang-only and spreads the inner slot loops (run-time bound pt_nq, before CASIM_PT_NQ) over vector(128): one point per
+    ! 128-thread block, 10-25x slower (seen in -Minfo=accel). The inner loops must stay seq.
+    real(wp) :: step_length, sed_length, qnan, stl, sdl
+    logical :: keep1, dgo
+    integer :: nzl, mml
+    real(wp) :: dgl(8)
+#if CASIM_PT_NQ == 12
+    real(wp) :: dgi(9:28)
+#endif
+    real :: inv_allsubs
+    real(wp) :: q(CASIM_PT_NQ), qm(CASIM_PT_NQ), te(CASIM_PT_NQ), qi(CASIM_PT_NQ), dd(6), ff(4), pe(CASIM_PT_NQ), pw1, pw2
+    logical :: fo(2), act, lastsed
+#if CASIM_PT_NQ == 12
+    real(wp) :: ddi(15), pwi(5), rhol, pl, exl, thl, tkl, tcl, q0l, wl, dzl
+    logical :: ltc, sig
+    integer :: is
+#endif
+
+    nsubsteps=max(1, ceiling(dt/max_step_length))
+    step_length=dt/nsubsteps
+    nsubseds=max(1, ceiling(step_length/max_sed_length))
+    sed_length=step_length/nsubseds
+    inv_allsubs = 1.0 / real( nsubseds * nsubsteps)
+    call ws_alloc(nz, nc)
+    nact=0
+
+    if (ws_nan) then
+      qnan=transfer(-2251799813685248_8, 1.0_wp)   ! quiet NaN
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq)
+      do c=1, nc
+        do k=1, nz
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=qnan; ws_qm(k,c,iq)=qnan; ws_t(k,c,iq)=qnan; ws_pe(k,c,iq)=qnan
+          end do
+          do iq=1, pt_nd
+            ws_d(k,c,iq)=qnan
+          end do
+          ws_f(k,c,1)=qnan; ws_f(k,c,2)=qnan; ws_f(k,c,3)=qnan; ws_f(k,c,4)=qnan
+          ws_fo(k,c,1)=.true.; ws_fo(k,c,2)=.true.; ws_act(k,c)=.true.
+          if (k == 1) then
+            ws_pw(c,1)=qnan; ws_pw(c,2)=qnan; ws_pc(c,1)=qnan; ws_pc(c,2)=qnan
+          end if
+#if CASIM_PT_NQ == 12
+            do iq=5, 10
+              ws_f(k,c,iq)=qnan
+            end do
+            ws_fo(k,c,3)=.true.; ws_fo(k,c,4)=.true.; ws_fo(k,c,5)=.true.
+            do iq=0, pt_nslot
+              ws_pr(k,c,iq)=qnan
+            end do
+            ws_sig(k,c)=.true.
+            if (k == 1) then
+              do iq=3, 5
+                ws_pw(c,iq)=qnan; ws_pc(c,iq)=qnan
+              end do
+            end if
+#endif
+        end do
+      end do
+    end if
+
+    ! K0: qmod, tidy_qin, first queries (on qmod), state, tendency accumulators, passive check
+#if CASIM_PT_NQ == 12
+    !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, qm, dd, ddi)
+#else
+    !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, qm, dd)
+#endif
+    do c=1, nc
+      do k=1, nz
+        mc=min(c, nm)
+        nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+        do iq=1, CASIM_PT_NQ
+          qm(iq)=q_in(k,c,iq)+dt*dq(k,c,iq)
+        end do
+        call pt_tidy_qin(qm, m_exner(k,mc))
+        call pt_query(cloud_params, qm, dd(1), dd(2), dd(3))
+        call pt_query(rain_params, qm, dd(4), dd(5), dd(6))
+#if CASIM_PT_NQ == 12
+          call pt_query(ice_params, qm, ddi(7), ddi(8), ddi(9))
+          call pt_query(snow_params, qm, ddi(10), ddi(11), ddi(12))
+          call pt_query(graupel_params, qm, ddi(13), ddi(14), ddi(15))
+          do iq=7, 15
+            ws_d(k,c,iq)=ddi(iq)
+          end do
+#endif
+        do iq=1, CASIM_PT_NQ
+          ws_qm(k,c,iq)=qm(iq); ws_q(k,c,iq)=qm(iq); ws_t(k,c,iq)=0.0_wp
+        end do
+        do iq=1, 6
+          ws_d(k,c,iq)=dd(iq)
+        end do
+        if (pt_qws(k, nzl, q_in(k,c,i_th), m_exner(k,mc), m_p(k,mc)) == 0.0) call mphys_flag_error(bad_values, 90)
+        if (k == 1) then
+          ws_pc(c,1)=0.0; ws_pc(c,2)=0.0
+#if CASIM_PT_NQ == 12
+            ws_pc(c,3)=0.0; ws_pc(c,4)=0.0; ws_pc(c,5)=0.0
+#endif
+        end if
+      end do
+    end do
+
+    do n=1, nsubsteps
+      ! K1: mask; flux 0 and flags false where K2 does not run; dg rates of the substep reset; precip_w reset
+      na=0
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q) reduction(+:na)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q) reduction(+:na)
+#endif
+      do c=1, nc
+        do k=1, nz
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          act=pt_active(q, m_exner(k,mc), m_p(k,mc), mml)
+#ifdef CASIM_GPU_COUNT
+          if (n > 1 .and. act .and. .not. ws_act(k,c)) then
+            CNT(18)
+          end if
+#endif
+          ws_act(k,c)=act
+          if (act) na=na+1
+          if (.not. act) then
+            ws_f(k,c,1)=0.0_wp; ws_f(k,c,2)=0.0_wp; ws_f(k,c,3)=0.0_wp; ws_f(k,c,4)=0.0_wp
+            ws_fo(k,c,1)=.false.; ws_fo(k,c,2)=.false.
+#if CASIM_PT_NQ == 12
+              ws_f(k,c,5)=0.0_wp; ws_f(k,c,6)=0.0_wp; ws_f(k,c,7)=0.0_wp; ws_f(k,c,8)=0.0_wp
+              ws_f(k,c,9)=0.0_wp; ws_f(k,c,10)=0.0_wp
+              ws_fo(k,c,3)=.false.; ws_fo(k,c,4)=.false.; ws_fo(k,c,5)=.false.
+#endif
+          end if
+          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+          if (dgo) then
+            dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3); dgl(4)=dg(k,c,4); dgl(5)=dg(k,c,5); dgl(6)=dg(k,c,6)
+            call pt_dg_reset(dgl(1), dgl(2), dgl(3), dgl(4), dgl(5), dgl(6))
+            dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3); dg(k,c,4)=dgl(4); dg(k,c,5)=dgl(5); dg(k,c,6)=dgl(6)
+#if CASIM_PT_NQ == 12
+              call pt_i_dg_reset(dgi)
+              do iq=9, 28
+                dg(k,c,iq)=dgi(iq)
+              end do
+#endif
+          end if
+          if (k == 1) then
+            ws_pw(c,1)=0.0; ws_pw(c,2)=0.0
+#if CASIM_PT_NQ == 12
+              ws_pw(c,3)=0.0; ws_pw(c,4)=0.0; ws_pw(c,5)=0.0
+#endif
+          end if
+        end do
+      end do
+      if (count_act) nact=nact+na
+
+#if CASIM_PT_NQ == 12
+      ! ---- ice (option 22222). KI0: queries (n > 1), slots and sig zeroed, warm rates into the
+      ! slots and sig (revp); KI1: collection (iacc x9, sagg, sbrk); KI2: wetgrowth, hallet_mossop, inuc, saut, ihom,
+      ! idep, ensure_saturated, melting (after the rates they read); KI3: ensure_positive pos1-4, sums gpl_18/19/21,
+      ! update_q; KIb: condevp (pt_k2b); KIc: 5 queries and the sedimentation fluxes. Active points only.
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          if (n == 1) then
+            do iq=1, 15
+              ddi(iq)=ws_d(k,c,iq)
+            end do
+          else   ! the reference's queries at the end of substep n-1
+            call pt_query(cloud_params, q, ddi(1), ddi(2), ddi(3))
+            call pt_query(rain_params, q, ddi(4), ddi(5), ddi(6))
+            call pt_query(ice_params, q, ddi(7), ddi(8), ddi(9))
+            call pt_query(snow_params, q, ddi(10), ddi(11), ddi(12))
+            call pt_query(graupel_params, q, ddi(13), ddi(14), ddi(15))
+            do iq=1, 15
+              ws_d(k,c,iq)=ddi(iq)
+            end do
+          end if
+          do iq=0, pt_nslot
+            ws_pr(k,c,iq)=0.0_wp
+          end do
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_i_warm(k, c, nzl, stl, m_rho(k,mc), m_p(k,mc), m_exner(k,mc), q_in(k,c,i_th), q, ddi, sig)
+          ws_sig(k,c)=sig
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq)
+          end do
+        end do
+      end do
+      ! KI1 in three kernels (iacw sacw saci; raci sacr; gacw gacr gaci gacs sagg sbrk): 255 registers and a spill as
+      ! one kernel. Every collection routine reads q and the queries only and writes its own slots, so the split is exact.
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          do iq=1, 15
+            ddi(iq)=ws_d(k,c,iq)
+          end do
+          sig=ws_sig(k,c)
+          rhol=m_rho(k,mc); exl=m_exner(k,mc); thl=q_in(k,c,i_th)
+          tkl=thl*exl
+          tcl=tkl-273.15
+          ltc=.not. (tkl > 273.15)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_i_coll1(k, c, stl, ltc, sig, q, ddi, rhol, tkl, tcl)
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          do iq=1, 15
+            ddi(iq)=ws_d(k,c,iq)
+          end do
+          sig=ws_sig(k,c)
+          rhol=m_rho(k,mc); exl=m_exner(k,mc); thl=q_in(k,c,i_th)
+          tkl=thl*exl
+          tcl=tkl-273.15
+          ltc=.not. (tkl > 273.15)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_i_coll2(k, c, stl, ltc, sig, q, ddi, rhol, tkl, tcl)
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          do iq=1, 15
+            ddi(iq)=ws_d(k,c,iq)
+          end do
+          sig=ws_sig(k,c)
+          rhol=m_rho(k,mc); exl=m_exner(k,mc); thl=q_in(k,c,i_th)
+          tkl=thl*exl
+          tcl=tkl-273.15
+          ltc=.not. (tkl > 273.15)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_i_coll3(k, c, stl, ltc, sig, q, ddi, rhol, tkl, tcl)
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, pl, exl, thl, tkl, tcl, ltc, q0l, wl)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          do iq=1, 15
+            ddi(iq)=ws_d(k,c,iq)
+          end do
+          sig=ws_sig(k,c)
+          rhol=m_rho(k,mc); pl=m_p(k,mc); exl=m_exner(k,mc); thl=q_in(k,c,i_th); wl=w_in(k,c)
+          tkl=thl*exl
+          tcl=tkl-273.15
+          ltc=.not. (tkl > 273.15)
+          q0l=qsaturation(273.15_wp, pl/100.0)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_i_thermo(k, c, stl, ltc, sig, q, ddi, rhol, pl, exl, tkl, tcl, q0l, wl)
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, exl)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+          end do
+          exl=m_exner(k,mc)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3)
+          call pt_i_sums(k, c, stl, exl, q, qm, te, dgo, dgl(1), dgl(2), dgl(3))
+          dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3)
+          if (dgo) then   ! column_dg_gather(0): the process rates, read after the last rate writer (ensure_positive)
+            call pt_i_dg_rates(k, c, dgi)
+            do iq=9, 28
+              if (iq /= 15 .and. iq /= 23 .and. iq /= 28) dg(k,c,iq)=dgi(iq)
+            end do
+          end if
+#ifdef CASIM_GPU_DEBUG
+          if (ws_pr(k,c,0) /= 0.0_wp) print '(A,2I6,ES12.4)', 'CASIMPT_DBG slot sink not zero', k, c, ws_pr(k,c,0)
+#endif
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+          end do
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+          end do
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          dgl(4)=dg(k,c,4)
+          call pt_k2b(stl, m_p(k,mc), m_exner(k,mc), q, qm, te, dgo, dgl(4))
+          dg(k,c,4)=dgl(4)
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+          end do
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          call pt_i_qflux(k, c, nzl, q, m_rho(k,mc))
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq)
+          end do
+        end do
+      end do
+#else
+
+#ifdef CASIM_GPU_FUSED
+      ! K2 (fused variant, -DCASIM_GPU_FUSED): the point kernel (active points)
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, dd, ff, fo, pe)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, dd, ff, fo, pe)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+          end do
+          if (n == 1) then
+            do iq=1, 6
+              dd(iq)=ws_d(k,c,iq)
+            end do
+          else   ! the reference's query at the end of substep n-1
+            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+          end if
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_k2e(k, nzl, stl, m_rho(k,mc), m_p(k,mc), m_exner(k,mc), q_in(k,c,i_th), q, &
+               dd(4), dd(5), dd(6), pe)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+          dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3)
+          call pt_k2a(stl, m_rho(k,mc), m_exner(k,mc), q, qm, te, pe, dgo, dgl(1), dgl(2), dgl(3))
+          dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3)
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+          dgl(4)=dg(k,c,4)
+          call pt_k2b(stl, m_p(k,mc), m_exner(k,mc), q, qm, te, dgo, dgl(4))
+          dg(k,c,4)=dgl(4)
+          call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+          call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+          call pt_sedflux(cloud_params, k, nzl, q, m_rho(k,mc), dd(1), dd(2), dd(3), ff(1), ff(2), fo(1), .false.)
+          call pt_sedflux(rain_params, k, nzl, q, m_rho(k,mc), dd(4), dd(5), dd(6), ff(3), ff(4), fo(2), .true.)
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+          end do
+          ws_f(k,c,1)=ff(1); ws_f(k,c,2)=ff(2); ws_f(k,c,3)=ff(3); ws_f(k,c,4)=ff(4)
+          ws_fo(k,c,1)=fo(1); ws_fo(k,c,2)=fo(2)
+        end do
+      end do
+#else
+      ! K2 split (default): K2e queries (n>1) and the rain evaporation rate; K2a other rates, ensure_positive, sum;
+      ! K2b condevp + sum; K2c queries + sedimentation fluxes. q, the tendency accumulators and the evaporation rate go
+      ! through ws between the stages (same operations, same order).
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, dd, pe)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, dd, pe)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          if (n == 1) then
+            dd(4)=ws_d(k,c,4); dd(5)=ws_d(k,c,5); dd(6)=ws_d(k,c,6)
+          else   ! the reference's query at the end of substep n-1 (limit_psd may rewrite numbers)
+            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+          end if
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          call pt_k2e(k, nzl, stl, m_rho(k,mc), m_p(k,mc), m_exner(k,mc), q_in(k,c,i_th), q, &
+               dd(4), dd(5), dd(6), pe)
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_pe(k,c,iq)=pe(iq)
+          end do
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, pe)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, pe)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq); pe(iq)=ws_pe(k,c,iq)
+          end do
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+          dgl(1)=dg(k,c,1); dgl(2)=dg(k,c,2); dgl(3)=dg(k,c,3)
+          call pt_k2a(stl, m_rho(k,mc), m_exner(k,mc), q, qm, te, pe, dgo, dgl(1), dgl(2), dgl(3))
+          dg(k,c,1)=dgl(1); dg(k,c,2)=dgl(2); dg(k,c,3)=dgl(3)
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+          end do
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+          end do
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+          dgl(4)=dg(k,c,4)
+          call pt_k2b(stl, m_p(k,mc), m_exner(k,mc), q, qm, te, dgo, dgl(4))
+          dg(k,c,4)=dgl(4)
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+          end do
+        end do
+      end do
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, dd)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, dd)
+#endif
+      do c=1, nc
+        do k=1, nz
+          if (.not. ws_act(k,c)) cycle
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq)
+          end do
+          call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+          call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+          call pt_sedflux(cloud_params, k, nzl, q, m_rho(k,mc), dd(1), dd(2), dd(3), ws_f(k,c,1), ws_f(k,c,2), &
+               ws_fo(k,c,1), .false.)
+          call pt_sedflux(rain_params, k, nzl, q, m_rho(k,mc), dd(4), dd(5), dd(6), ws_f(k,c,3), ws_f(k,c,4), &
+               ws_fo(k,c,2), .true.)
+          ws_q(k,c,i_nl)=q(i_nl); ws_q(k,c,i_nr)=q(i_nr)
+        end do
+      end do
+#endif
+#endif
+
+      if (l_sed) then
+        do nsed=1, nsubseds
+          if (nsed > 1) then
+            ! K3a: queries on q (all points) and the fluxes
+#if CASIM_PT_NQ == 12
+            !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, dd)
+#else
+            !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, dd)
+#endif
+            do c=1, nc
+              do k=1, nz
+                mc=min(c, nm)
+                nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+                do iq=1, CASIM_PT_NQ
+                  q(iq)=ws_q(k,c,iq)
+                end do
+#if CASIM_PT_NQ == 12
+                  call pt_i_qflux(k, c, nzl, q, m_rho(k,mc))
+                  do iq=1, CASIM_PT_NQ
+                    ws_q(k,c,iq)=q(iq)
+                  end do
+                  cycle
+#endif
+                call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+                call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+                call pt_sedflux(cloud_params, k, nzl, q, m_rho(k,mc), dd(1), dd(2), dd(3), ws_f(k,c,1), ws_f(k,c,2), &
+                     ws_fo(k,c,1), .false.)
+                call pt_sedflux(rain_params, k, nzl, q, m_rho(k,mc), dd(4), dd(5), dd(6), ws_f(k,c,3), ws_f(k,c,4), &
+                     ws_fo(k,c,2), .true.)
+                ws_q(k,c,i_nl)=q(i_nl); ws_q(k,c,i_nr)=q(i_nr)
+              end do
+            end do
+          end if
+          lastsed = nsed == nsubseds
+          ! K3b: apply (reads flux and flags at k+1 only)
+#if CASIM_PT_NQ == 12
+          !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, pw1, pw2, pwi, is)
+#else
+          !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, pw1, pw2)
+#endif
+          do c=1, nc
+            do k=1, nz
+              mc=min(c, nm)
+              nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+              do iq=1, CASIM_PT_NQ
+                qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+              end do
+              pw1=0.0_wp; pw2=0.0_wp
+              if (k == 1) then
+                pw1=ws_pw(c,1); pw2=ws_pw(c,2)
+              end if
+              sdl=sed_length   ! loop-private copy, see CASIM_PT_ACTUALS
+              ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+              dgl(5)=dg(k,c,5); dgl(6)=dg(k,c,6)
+#if CASIM_PT_NQ == 12
+                dgi(15)=0.0_wp; dgi(23)=0.0_wp; dgi(28)=0.0_wp
+                if (dgo) then
+                  dgi(15)=dg(k,c,15); dgi(23)=dg(k,c,23); dgi(28)=dg(k,c,28)
+                end if
+                do is=1, 5
+                  pwi(is)=0.0_wp
+                  if (k == 1) pwi(is)=ws_pw(c,is)
+                end do
+                call pt_i_sedapply(k, c, nzl, sdl, m_rho(k,mc), m_dz(k,mc), qm, q, te, dgo, dgl(5), dgl(6), dgi(15), dgi(23), &
+                     dgi(28), pwi)
+                if (dgo) then
+                  dg(k,c,15)=dgi(15); dg(k,c,23)=dgi(23); dg(k,c,28)=dgi(28)
+                end if
+                if (k == 1) then
+                  do is=1, 5
+                    ws_pw(c,is)=pwi(is)
+                  end do
+                end if
+#else
+              call pt_sedapply(k, nzl, sdl, m_rho(k,mc), m_dz(k,mc), ws_f(k,c,1), ws_f(min(k+1,nz),c,1), &
+                   ws_f(k,c,2), ws_f(min(k+1,nz),c,2), ws_f(k,c,3), ws_f(min(k+1,nz),c,3), ws_f(k,c,4), &
+                   ws_f(min(k+1,nz),c,4), ws_fo(k,c,1), ws_fo(min(k+1,nz),c,1), ws_fo(k,c,2), ws_fo(min(k+1,nz),c,2), &
+                   qm, q, te, dgo, dgl(5), dgl(6), pw1, pw2)
+              if (k == 1) then   ! level-1 precipitation accumulators: only the k = 1 thread touches ws_pw
+                ws_pw(c,1)=pw1; ws_pw(c,2)=pw2
+              end if
+#endif
+              dg(k,c,5)=dgl(5); dg(k,c,6)=dgl(6)
+#ifdef CASIM_GPU_DEBUG
+              if (.not. all(abs(te) < huge(1.0_wp))) print '(A,3I6,6ES12.4,/,6ES12.4)', 'CASIMPT_DBG K3b', k, c, mc, te, &
+                   m_rho(k,mc), m_dz(k,mc), ws_f(k,c,3), ws_f(min(k+1,nz),c,3), qm(i_qr), dt
+#endif
+              do iq=1, CASIM_PT_NQ
+                ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+              end do
+              if (k == 1 .and. lastsed) then
+                ws_pc(c,1)=ws_pc(c,1)+ws_pw(c,1)
+                ws_pc(c,2)=ws_pc(c,2)+ws_pw(c,2)
+#if CASIM_PT_NQ == 12
+                  ws_pc(c,3)=ws_pc(c,3)+ws_pw(c,3)
+                  ws_pc(c,4)=ws_pc(c,4)+ws_pw(c,4)
+                  ws_pc(c,5)=ws_pc(c,5)+ws_pw(c,5)
+#endif
+              end if
+            end do
+          end do
+        end do
+      else
+        !$acc parallel loop default(present)
+        do c=1, nc
+          ws_pc(c,1)=ws_pc(c,1)+ws_pw(c,1)
+          ws_pc(c,2)=ws_pc(c,2)+ws_pw(c,2)
+#if CASIM_PT_NQ == 12
+            ws_pc(c,3)=ws_pc(c,3)+ws_pw(c,3)
+            ws_pc(c,4)=ws_pc(c,4)+ws_pw(c,4)
+            ws_pc(c,5)=ws_pc(c,5)+ws_pw(c,5)
+#endif
+        end do
+      end if
+    end do
+
+    ! K4a: query of the last substep (nsubsteps>1, before tidy2) and qtidy(tidy2), its sum and update_q
+    if (nsubsteps > 1 .or. sw_tidy2) then
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, dd)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te, dd)
+#endif
+      do c=1, nc
+        do k=1, nz
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+          end do
+          if (nsubsteps > 1) then
+            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+#if CASIM_PT_NQ == 12
+              call pt_query(ice_params, q, dd(1), dd(2), dd(3))
+              call pt_query(snow_params, q, dd(1), dd(2), dd(3))
+              call pt_query(graupel_params, q, dd(1), dd(2), dd(3))
+#endif
+          end if
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          if (sw_tidy2) call pt_qtidy(stl, m_exner(k,mc), q, qm, te)
+          do iq=1, CASIM_PT_NQ
+            ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
+          end do
+        end do
+      end do
+    end if
+
+    ! K4b: final tendency, surface rates, dg cond/evap
+#if CASIM_PT_NQ == 12
+    !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, keep1, qm, te, qi)
+#else
+    !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, keep1, qm, te, qi)
+#endif
+    do c=1, nc
+      do k=1, nz
+        mc=min(c, nm)
+        nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+        do iq=1, CASIM_PT_NQ
+          qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq); qi(iq)=q_in(k,c,iq)
+        end do
+        do iq=1, CASIM_PT_NQ
+          te(iq)=te(iq)+qm(iq)- qi(iq)-dq(k,c,iq)*dt
+          te(iq)=te(iq)/dt
+          tend(k,c,iq)=te(iq)
+        end do
+#ifdef CASIM_GPU_DEBUG
+        if (.not. all(abs(te) < huge(1.0_wp))) print '(A,2I6,6ES12.4,/,6ES12.4,/,6ES12.4,/,ES12.4)', 'CASIMPT_DBG K4', k, c, &
+             te, qm, qi, dt
+#endif
+        if (k == 1) then
+          ws_pc(c,1) = ws_pc(c,1) * inv_allsubs
+          ws_pc(c,2) = ws_pc(c,2) * inv_allsubs
+#if CASIM_PT_NQ == 12
+            ws_pc(c,3) = ws_pc(c,3) * inv_allsubs
+            ws_pc(c,4) = ws_pc(c,4) * inv_allsubs
+            ws_pc(c,5) = ws_pc(c,5) * inv_allsubs
+#endif
+          ws_pc(c,2) = ws_pc(c,1) + ws_pc(c,2)
+          surf(c,1)=ws_pc(c,1); surf(c,2)=ws_pc(c,2)
+#if CASIM_PT_NQ == 12
+            ws_pc(c,4) = ws_pc(c,3) + ws_pc(c,4) + ws_pc(c,5)
+            surf(c,3)=ws_pc(c,4); surf(c,4)=ws_pc(c,5)
+#endif
+        end if
+        keep1=nsubsteps == 1 .and. nsubseds == 1   ! loop-private actual (see stl)
+        ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
+        if (dgo) then
+          dgl(4)=dg(k,c,4); dgl(7)=dg(k,c,7); dgl(8)=dg(k,c,8)
+          call pt_dg_cond(keep1, dgl(4), 1.0_wp/m_exner(k,mc), &
+               dgl(7), dgl(8))
+          dg(k,c,4)=dgl(4); dg(k,c,7)=dgl(7); dg(k,c,8)=dgl(8)
+        end if
+      end do
+    end do
+  end subroutine CASIM_PT_STEP_NAME

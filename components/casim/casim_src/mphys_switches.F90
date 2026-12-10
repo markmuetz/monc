@@ -418,7 +418,11 @@ module mphys_switches
   !$acc declare create(l_tidy_conserve_e)  ! GPU port
   logical :: l_tidy_conserve_q = .true.
   !$acc declare create(l_tidy_conserve_q)  ! GPU port
+#ifdef CASIM_GPU_TEST_TIDYALL
+  logical :: l_tidy_negonly    = .false. ! test builds only: tidy small values too, to exercise the qtidy resets
+#else
   logical :: l_tidy_negonly    = .true.  ! Only tidy up negative (i.e. not small) values 
+#endif
   !$acc declare create(l_tidy_negonly)  ! GPU port
 
   logical :: l_preventsmall = .false.  ! Modify tendencies to prevent production of small quantities

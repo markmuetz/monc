@@ -27,7 +27,7 @@ module casim_mod
   use mphys_die, only : mphys_report_flagged
   use casim_parent_mod, only : casim_parent, parent_um
   use mphys_tidy, only : MAX_NTOTALA_GPU
-  use casim_warm_pt, only : casim_warm_pt_init, casim_warm_pt_step, casim_warm_pt_counts, CASIM_PT_NCNT   ! point kernels
+  use casim_warm_pt, only : casim_warm_pt_init, casim_warm_pt_step, casim_warm_pt_counts, CASIM_PT_NCNT, pt_ndg   ! point kernels
 
   ! casim modules...
   use variable_precision, ONLY: wp
@@ -190,10 +190,10 @@ module casim_mod
   ! default .false. = the column kernel, unchanged). casim_point_mask_mode: 0 per-point mask, 1 all points.
   ! casim_point_ws_nan: NaN-fill the workspace before each call. casim_point_count: active points per step (log).
   logical, save :: casim_pt=.false., pt_ws_nan=.false., pt_count=.false.
-  integer, save :: pt_mask_mode=0
-  real(wp), allocatable :: pk_q(:,:,:), pk_dq(:,:,:), pk_tend(:,:,:), pk_surf(:,:), pk_dg(:,:,:)
+  integer, save :: pt_mask_mode=0, pk_nq=0   ! pk_nq: q slots of the pack arrays (casim_warm_pt_init)
+  real(wp), allocatable :: pk_q(:,:,:), pk_dq(:,:,:), pk_tend(:,:,:), pk_surf(:,:), pk_dg(:,:,:), pk_w(:,:)
   real(wp), allocatable :: pk_rho(:,:), pk_p(:,:), pk_ex(:,:), pk_dz(:,:)
-  !$acc declare create(pk_q, pk_dq, pk_tend, pk_surf, pk_dg, pk_rho, pk_p, pk_ex, pk_dz)
+  !$acc declare create(pk_q, pk_dq, pk_tend, pk_surf, pk_dg, pk_rho, pk_p, pk_ex, pk_dz, pk_w)
 
   INTEGER ::   ils,ile, jls,jle, kls,kle, &
      its,ite, jts,jte, kts,kte
@@ -765,8 +765,9 @@ contains
          pt_ws_nan=options_get_logical(current_state%options_database, "casim_point_ws_nan")
     if (options_has_key(current_state%options_database, "casim_point_count")) &
          pt_count=options_get_logical(current_state%options_database, "casim_point_count")
-    if (.not. l_warm .or. option /= 22000 .or. aerosol_option /= 0 .or. cs_l_process .or. iopt_act /= 0) &
-         call log_master_log(LOG_ERROR, "casim_point_kernels: option 22000 with aerosol_option=0, iopt_act=0 only")
+    if (.not. (option == 22000 .and. l_warm) .and. .not. (option == 22222 .and. .not. l_warm) .or. &
+         aerosol_option /= 0 .or. cs_l_process .or. iopt_act /= 0) call log_master_log(LOG_ERROR, &
+         "casim_point_kernels: option 22000 or 22222 with aerosol_option=0, iopt_act=0 only")
     if (l_gamma_online .or. l_subseds_maxv .or. l_kfsm .or. l_rp2_casim .or. l_passive .or. &
          l_cfrac_casim_diag_scheme .or. l_sed_icecloud_as_1m) call log_master_log(LOG_ERROR, &
          "casim_point_kernels: l_gamma_online, l_subseds_maxv, l_kfsm, l_rp2_casim, l_passive, the diagnostic cloud scheme "// &
@@ -775,11 +776,14 @@ contains
     if (casim_parent == parent_um .or. casim_parent == parent_kid) call log_master_log(LOG_ERROR, &
          "casim_point_kernels: UM and KiD parents are not supported")
     if (pt_mask_mode /= 0 .and. pt_mask_mode /= 1) call log_master_log(LOG_ERROR, "casim_point_mask_mode: 0 or 1")
-    call casim_warm_pt_init(ierr, msg)
+    call casim_warm_pt_init(pk_nq, ierr, msg)
     if (ierr /= 0) call log_master_log(LOG_ERROR, trim(msg))
     nzc=kle-kls+1
-    allocate(pk_q(nzc, nxy_alloc, 6), pk_dq(nzc, nxy_alloc, 6), pk_tend(nzc, nxy_alloc, 6), pk_surf(nxy_alloc, 2), &
-         pk_dg(nzc, nxy_alloc, 8), pk_rho(nzc, 1), pk_p(nzc, 1), pk_ex(nzc, 1), pk_dz(nzc, 1))
+    allocate(pk_w(nzc, nxy_alloc))
+    pk_w=0.0_wp
+    !$acc update device(pk_w)
+    allocate(pk_q(nzc, nxy_alloc, pk_nq), pk_dq(nzc, nxy_alloc, pk_nq), pk_tend(nzc, nxy_alloc, pk_nq), pk_surf(nxy_alloc, 4), &
+         pk_dg(nzc, nxy_alloc, pt_ndg), pk_rho(nzc, 1), pk_p(nzc, 1), pk_ex(nzc, 1), pk_dz(nzc, 1))
     pk_dg=0.0_wp
     !$acc update device(pk_dg)
     write(msg, '(A,I0,A,L1,A,L1)') "casim_point_kernels on: mask_mode=", pt_mask_mode, " ws_nan=", pt_ws_nan, &
@@ -815,18 +819,39 @@ contains
         nc=min(nxy_alloc, ncol-c0+1)
         if (casim_pt) then   ! point kernels
           call casim_point_chunk(nzl, ny, nx, ys, xs, nyi, c0, nc, kls, kle, merge(kls-1, 0, casim_fix_levels), &
-               dtwp, sfc_warm, current_state%timestep, &
+               dtwp, .not. l_warm, sfc_warm, current_state%timestep, &
                vc%thref, vc%rprefrcp, vc%prefn, vc%dz, vc%rhon, current_state%zth%data, current_state%sth%data, &
+               current_state%zw%data, &
                current_state%zq(iqv)%data, current_state%zq(iql)%data, current_state%zq(iqr)%data, &
                current_state%zq(inl)%data, current_state%zq(inr)%data, &
+               current_state%zq(merge(iqi, iqv, iqi > 0))%data, current_state%zq(merge(iqs, &
+                 iqv, iqs > 0))%data, current_state%zq(merge(iqg, iqv, iqg > 0))%data, current_state%zq(merge(ini, iqv, &
+                 ini > 0))%data, current_state%zq(merge(ins, iqv, ins > 0))%data, current_state%zq(merge(ing, iqv, &
+                 ing > 0))%data, &
                current_state%sq(iqv)%data, current_state%sq(iql)%data, current_state%sq(iqr)%data, &
                current_state%sq(inl)%data, current_state%sq(inr)%data, &
+               current_state%sq(merge(iqi, iqv, iqi > 0))%data, current_state%sq(merge(iqs, &
+                 iqv, iqs > 0))%data, current_state%sq(merge(iqg, iqv, iqg > 0))%data, current_state%sq(merge(ini, iqv, &
+                 ini > 0))%data, current_state%sq(merge(ins, iqv, ins > 0))%data, current_state%sq(merge(ing, iqv, &
+                 ing > 0))%data, &
                surface_precip, surface_cloudsed, surface_rainsed, &
                gl_dg, casim_monc_dgs%precip, casim_monc_dgs%SurfaceRainR, casim_monc_dgs%SurfaceCloudR, &
                casim_monc_dgs%praut, casim_monc_dgs%pracw, casim_monc_dgs%prevp, casim_monc_dgs%pcond, &
                casim_monc_dgs%psedl, casim_monc_dgs%psedr, casim_monc_dgs%dth_cond_evap, &
                casim_monc_dgs%dqv_cond_evap, casim_monc_dgs%dth_total, casim_monc_dgs%dqv_total, &
                casim_monc_dgs%dqc, casim_monc_dgs%dqr)
+          if (gl_dg .and. .not. l_warm) call casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, .true., &
+               casdiags%l_surface_snow, casdiags%l_surface_graup, casdiags%l_precip, [casdiags%l_phomc, casdiags%l_pinuc, casdiags%l_pidep, casdiags%l_piacw, casdiags%l_pisub, casdiags%l_pimlt, &
+               casdiags%l_psedi, casdiags%l_psmlt, casdiags%l_psaut, casdiags%l_psaci, casdiags%l_psacw, casdiags%l_psacr, casdiags%l_pssub, &
+               casdiags%l_psdep, casdiags%l_pseds, casdiags%l_pgacw, casdiags%l_pgacs, casdiags%l_pgmlt, casdiags%l_pgsub, casdiags%l_psedg, casdiags%l_dqi, casdiags%l_dqs, casdiags%l_dqg], &
+               casim_monc_dgs%precip, &
+               casim_monc_dgs%SurfaceSnowR, casim_monc_dgs%SurfaceGraupR, &
+               casim_monc_dgs%phomc, casim_monc_dgs%pinuc, casim_monc_dgs%pidep, casim_monc_dgs%piacw, &
+               casim_monc_dgs%pisub, casim_monc_dgs%pimlt, casim_monc_dgs%psedi, casim_monc_dgs%psmlt, &
+               casim_monc_dgs%psaut, casim_monc_dgs%psaci, casim_monc_dgs%psacw, casim_monc_dgs%psacr, &
+               casim_monc_dgs%pssub, casim_monc_dgs%psdep, casim_monc_dgs%pseds, casim_monc_dgs%pgacw, &
+               casim_monc_dgs%pgacs, casim_monc_dgs%pgmlt, casim_monc_dgs%pgsub, casim_monc_dgs%psedg, &
+               casim_monc_dgs%dqi, casim_monc_dgs%dqs, casim_monc_dgs%dqg)
           cycle
         end if
         call casim_column_kernel(nzl, ny, nx, ys, xs, nyi, c0, nc, kls, kle, merge(kls-1, 0, casim_fix_levels), dtwp, &
@@ -849,7 +874,7 @@ contains
              casim_monc_dgs%psedl, casim_monc_dgs%psedr, casim_monc_dgs%dth_cond_evap, &
              casim_monc_dgs%dqv_cond_evap, casim_monc_dgs%dth_total, casim_monc_dgs%dqv_total, &
              casim_monc_dgs%dqc, casim_monc_dgs%dqr)
-        if (gl_dg .and. .not. l_warm) call casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, &
+        if (gl_dg .and. .not. l_warm) call casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, .false., &
              casdiags%l_surface_snow, casdiags%l_surface_graup, casdiags%l_precip, [casdiags%l_phomc, casdiags%l_pinuc, casdiags%l_pidep, casdiags%l_piacw, casdiags%l_pisub, casdiags%l_pimlt, &
              casdiags%l_psedi, casdiags%l_psmlt, casdiags%l_psaut, casdiags%l_psaci, casdiags%l_psacw, casdiags%l_psacr, casdiags%l_pssub, &
              casdiags%l_psdep, casdiags%l_pseds, casdiags%l_pgacw, casdiags%l_pgacs, casdiags%l_pgmlt, casdiags%l_pgsub, casdiags%l_psedg, casdiags%l_dqi, casdiags%l_dqs, casdiags%l_dqg], &
@@ -1004,24 +1029,29 @@ contains
 
   !> Point kernels: pack MONC fields of columns c0 .. c0+nc-1 into CASIM slots (as casim_column_kernel), the point
   !! kernels, unpack (tendencies, below-kls doubling, surface rates, warm diagnostics) as casim_column_kernel does
-  subroutine casim_point_chunk(nz, ny, nx, ys, xs, nyi, c0, nc, kls, kle, koff, dt, sfc_warm, tstep, &
-       thref, exner_in, p_in, dz_in, rho_in, zth, sth, zqv, zql, zqr, znl, znr, sqv, sql, sqr, snl, snr, &
+  subroutine casim_point_chunk(nz, ny, nx, ys, xs, nyi, c0, nc, kls, kle, koff, dt, ice, sfc_warm, tstep, &
+       thref, exner_in, p_in, dz_in, rho_in, zth, sth, zw, zqv, zql, zqr, znl, znr, zqi, zqs, zqg, zni, zns, zng, &
+       sqv, sql, sqr, snl, snr, sqi, sqs, sqg, sni, sns, sng, &
        surf_precip, surf_cloud, surf_rain, dg_on, dg_precip, dg_srain, dg_scloud, dg_praut, dg_pracw, dg_prevp, &
        dg_pcond, dg_psedl, dg_psedr, dg_dthce, dg_dqvce, dg_dth, dg_dqv, dg_dqc, dg_dqr)
     integer, intent(in) :: nz, ny, nx, ys, xs, nyi, c0, nc, kls, kle, koff, tstep
     real(wp), intent(in) :: dt
-    logical, intent(in) :: sfc_warm, dg_on
+    logical, intent(in) :: ice, sfc_warm, dg_on
     real(kind=DEFAULT_PRECISION), intent(in) :: thref(nz), exner_in(nz), p_in(nz), dz_in(nz), rho_in(nz)
-    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: zth, zqv, zql, zqr, znl, znr
-    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: sth, sqv, sql, sqr, snl, snr
+    real(kind=FIELD_PRECISION), intent(in), dimension(nz, ny, nx) :: zth, zw, zqv, zql, zqr, znl, znr, zqi, zqs, zqg, zni, &
+        zns, zng
+    real(kind=FIELD_PRECISION), intent(inout), dimension(nz, ny, nx) :: sth, sqv, sql, sqr, snl, snr, sqi, sqs, sqg, sni, &
+        sns, sng
     real(wp), intent(inout) :: surf_precip(:,:), surf_cloud(:,:), surf_rain(:,:)
     real, intent(inout) :: dg_precip(:,:), dg_srain(:,:), dg_scloud(:,:)
     real, intent(inout), dimension(:,:,:) :: dg_praut, dg_pracw, dg_prevp, dg_pcond, dg_psedl, dg_psedr, &
          dg_dthce, dg_dqvce, dg_dth, dg_dqv, dg_dqc, dg_dqr
     integer :: cc, c, i, j, k, kc, nzc, jl, il2, ith, xqv, xql, xqr, xnl, xnr, nact, cnt(CASIM_PT_NCNT), nsub, nsed
+    integer :: xqi, xqs, xqg, xni, xns, xng
     real(wp) :: stl, sdl
-    character(len=400) :: msg
+    character(len=800) :: msg
     ith=cs_i_th; xqv=cs_i_qv; xql=cs_i_ql; xqr=cs_i_qr; xnl=cs_i_nl; xnr=cs_i_nr
+    xqi=cs_i_qi; xqs=cs_i_qs; xqg=cs_i_qg; xni=cs_i_ni; xns=cs_i_ns; xng=cs_i_ng
     nzc=kle-kls+1
     !$acc parallel loop default(present)
     do kc=1, nzc   ! passive profiles at CASIM levels (set_passive_column: level kc from index kc+koff)
@@ -1045,10 +1075,25 @@ contains
         pk_dq(kc, cc, xnl)=snl(k,j,i)
         pk_q(kc, cc, xnr)=znr(k,j,i)
         pk_dq(kc, cc, xnr)=snr(k,j,i)
+        if (ice) then
+          pk_q(kc, cc, xqi)=zqi(k,j,i)
+          pk_dq(kc, cc, xqi)=sqi(k,j,i)
+          pk_q(kc, cc, xqs)=zqs(k,j,i)
+          pk_dq(kc, cc, xqs)=sqs(k,j,i)
+          pk_q(kc, cc, xqg)=zqg(k,j,i)
+          pk_dq(kc, cc, xqg)=sqg(k,j,i)
+          pk_q(kc, cc, xni)=zni(k,j,i)
+          pk_dq(kc, cc, xni)=sni(k,j,i)
+          pk_q(kc, cc, xns)=zns(k,j,i)
+          pk_dq(kc, cc, xns)=sns(k,j,i)
+          pk_q(kc, cc, xng)=zng(k,j,i)
+          pk_dq(kc, cc, xng)=sng(k,j,i)
+          pk_w(kc, cc)=zw(kc+koff,j,i)   ! as casim_column_kernel (pf_w)
+        end if
       end do
     end do
-    call casim_warm_pt_step(nzc, nc, nxy_alloc, 1, dt, pk_rho, pk_p, pk_ex, pk_dz, pk_q, pk_dq, pk_tend, pk_surf, dg_on, pk_dg, &
-         pt_mask_mode, pt_ws_nan, pt_count, nact)
+    call casim_warm_pt_step(nzc, nc, nxy_alloc, 1, pk_nq, dt, pk_rho, pk_p, pk_ex, pk_dz, pk_q, pk_dq, pk_w, pk_tend, &
+         pk_surf, dg_on, pk_dg, pt_mask_mode, pt_ws_nan, pt_count, nact)
     if (pt_count) then
       call casim_column_steps(dt, nsub, stl, nsed, sdl)
       write(msg, '(A,I0,A,I0,A,I0,A,I0,A,I0)') "CASIMPT_ACT step ", tstep, " nsubsteps ", nsub, " nsubseds ", nsed, &
@@ -1057,7 +1102,7 @@ contains
     end if
 #ifdef CASIM_GPU_COUNT
     call casim_warm_pt_counts(cnt)
-    write(msg, '(A,I0,20(1X,I0))') "CASIMPT_CNT step ", tstep, cnt
+    write(msg, '(A,I0,56(1X,I0))') "CASIMPT_CNT step ", tstep, cnt
     write(*, '(A)') trim(msg)
 #endif
     !$acc parallel loop default(present)
@@ -1072,6 +1117,14 @@ contains
         sqr(k,j,i)=sqr(k,j,i)+pk_tend(kc, cc, xqr)
         snl(k,j,i)=snl(k,j,i)+pk_tend(kc, cc, xnl)
         snr(k,j,i)=snr(k,j,i)+pk_tend(kc, cc, xnr)
+        if (ice) then
+          sqi(k,j,i)=sqi(k,j,i)+pk_tend(kc, cc, xqi)
+          sqs(k,j,i)=sqs(k,j,i)+pk_tend(kc, cc, xqs)
+          sqg(k,j,i)=sqg(k,j,i)+pk_tend(kc, cc, xqg)
+          sni(k,j,i)=sni(k,j,i)+pk_tend(kc, cc, xni)
+          sns(k,j,i)=sns(k,j,i)+pk_tend(kc, cc, xns)
+          sng(k,j,i)=sng(k,j,i)+pk_tend(kc, cc, xng)
+        end if
       end do
       do k=1, kls-1   ! below kls the CPU path adds the input source term again
         sth(k,j,i)=sth(k,j,i)+real(sth(k,j,i), wp)
@@ -1080,11 +1133,21 @@ contains
         sqr(k,j,i)=sqr(k,j,i)+real(sqr(k,j,i), wp)
         snl(k,j,i)=snl(k,j,i)+real(snl(k,j,i), wp)
         snr(k,j,i)=snr(k,j,i)+real(snr(k,j,i), wp)
+        if (ice) then
+          sqi(k,j,i)=sqi(k,j,i)+real(sqi(k,j,i), wp)
+          sqs(k,j,i)=sqs(k,j,i)+real(sqs(k,j,i), wp)
+          sqg(k,j,i)=sqg(k,j,i)+real(sqg(k,j,i), wp)
+          sni(k,j,i)=sni(k,j,i)+real(sni(k,j,i), wp)
+          sns(k,j,i)=sns(k,j,i)+real(sns(k,j,i), wp)
+          sng(k,j,i)=sng(k,j,i)+real(sng(k,j,i), wp)
+        end if
       end do
       if (sfc_warm) then
         surf_precip(j-ys+1, i-xs+1)=real(pk_surf(cc,2))
         surf_cloud(j-ys+1, i-xs+1)=real(pk_surf(cc,1))
         surf_rain(j-ys+1, i-xs+1)=real(pk_surf(cc,2))-real(pk_surf(cc,1))
+      else
+        surf_precip(j-ys+1, i-xs+1)=real(pk_surf(cc,2))+real(pk_surf(cc,3))
       end if
       if (dg_on) then
         jl=j-ys+1; il2=i-xs+1
@@ -1112,11 +1175,12 @@ contains
 
   !> After casim_column_kernel, for the same chunk: the ice diagnostics of its columns (col_dg slots 9-28, the ice
   !! tendencies, surface snow and graupel) into casim_monc_dgs, as populate_casim_monc_dg does for ice
-  subroutine casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, l_snow, l_graup, l_precip, lon, dg_precip, &
+  subroutine casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, pt, l_snow, l_graup, l_precip, lon, dg_precip, &
        dg_ssnow, dg_sgraup, &
        dg_phomc, dg_pinuc, dg_pidep, dg_piacw, dg_pisub, dg_pimlt, dg_psedi, dg_psmlt, dg_psaut, dg_psaci, dg_psacw, dg_psacr, dg_pssub, dg_psdep, dg_pseds, dg_pgacw, dg_pgacs, dg_pgmlt, dg_pgsub, dg_psedg, &
        dg_dqi, dg_dqs, dg_dqg)
     integer, intent(in) :: ny, nx, ys, xs, nyi, c0, nc, kls, kle
+    logical, intent(in) :: pt   ! .true.: the point path's pk_dg, pk_tend, pk_surf; else the column's
     logical, intent(in) :: l_snow, l_graup, l_precip, lon(23)   ! lon: casdiags%l_<x> of the 20 rates, dqi, dqs, dqg
     real, intent(inout) :: dg_precip(:,:), dg_ssnow(:,:), dg_sgraup(:,:)
     real, intent(inout), dimension(:,:,:) :: dg_phomc, dg_pinuc, dg_pidep, dg_piacw, dg_pisub, dg_pimlt, dg_psedi, dg_psmlt, dg_psaut, dg_psaci, dg_psacw, dg_psacr, dg_pssub, dg_psdep, dg_pseds, dg_pgacw, dg_pgacs, dg_pgmlt, dg_pgsub, dg_psedg, &
@@ -1125,6 +1189,46 @@ contains
 
     xqi=cs_i_qi; xqs=cs_i_qs; xqg=cs_i_qg
     nzc=kle-kls+1
+    if (pt) then
+    !$acc parallel loop gang vector vector_length(64) default(present) copyin(lon)
+    do cc=1, nc
+      c=c0+cc-1
+      j=ys+mod(c-1, nyi); i=xs+(c-1)/nyi
+      jl=j-ys+1; il2=i-xs+1
+      if (l_snow) then
+        dg_ssnow(jl, il2)=pk_surf(cc,3)
+        if (l_precip) dg_precip(jl, il2)=real(pk_surf(cc,2))+real(pk_surf(cc,3))   ! single add, as the CPU path
+      end if
+      if (l_graup) dg_sgraup(jl, il2)=pk_surf(cc,4)
+      do kc=1, nzc
+        k=kc+kls-1
+        if (lon(1)) dg_phomc(k, jl, il2)=pk_dg(kc, cc, 9)
+        if (lon(2)) dg_pinuc(k, jl, il2)=pk_dg(kc, cc, 10)
+        if (lon(3)) dg_pidep(k, jl, il2)=pk_dg(kc, cc, 11)
+        if (lon(4)) dg_piacw(k, jl, il2)=pk_dg(kc, cc, 12)
+        if (lon(5)) dg_pisub(k, jl, il2)=pk_dg(kc, cc, 13)
+        if (lon(6)) dg_pimlt(k, jl, il2)=pk_dg(kc, cc, 14)
+        if (lon(7)) dg_psedi(k, jl, il2)=pk_dg(kc, cc, 15)
+        if (lon(8)) dg_psmlt(k, jl, il2)=pk_dg(kc, cc, 16)
+        if (lon(9)) dg_psaut(k, jl, il2)=pk_dg(kc, cc, 17)
+        if (lon(10)) dg_psaci(k, jl, il2)=pk_dg(kc, cc, 18)
+        if (lon(11)) dg_psacw(k, jl, il2)=pk_dg(kc, cc, 19)
+        if (lon(12)) dg_psacr(k, jl, il2)=pk_dg(kc, cc, 20)
+        if (lon(13)) dg_pssub(k, jl, il2)=pk_dg(kc, cc, 21)
+        if (lon(14)) dg_psdep(k, jl, il2)=pk_dg(kc, cc, 22)
+        if (lon(15)) dg_pseds(k, jl, il2)=pk_dg(kc, cc, 23)
+        if (lon(16)) dg_pgacw(k, jl, il2)=pk_dg(kc, cc, 24)
+        if (lon(17)) dg_pgacs(k, jl, il2)=pk_dg(kc, cc, 25)
+        if (lon(18)) dg_pgmlt(k, jl, il2)=pk_dg(kc, cc, 26)
+        if (lon(19)) dg_pgsub(k, jl, il2)=pk_dg(kc, cc, 27)
+        if (lon(20)) dg_psedg(k, jl, il2)=pk_dg(kc, cc, 28)
+        if (lon(21)) dg_dqi(k, jl, il2)=pk_tend(kc, cc, xqi)
+        if (lon(22)) dg_dqs(k, jl, il2)=pk_tend(kc, cc, xqs)
+        if (lon(23)) dg_dqg(k, jl, il2)=pk_tend(kc, cc, xqg)
+      end do
+    end do
+      return
+    end if
     !$acc parallel loop gang vector vector_length(64) default(present) copyin(lon)
     do cc=1, nc
       c=c0+cc-1
