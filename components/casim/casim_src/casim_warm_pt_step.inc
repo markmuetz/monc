@@ -35,7 +35,8 @@
 #if CASIM_PT_NQ == 12
     real(wp) :: ddi(15), pwi(5), rhol, pl, exl, thl, tkl, tcl, q0l, wl, dzl
     logical :: ltc, sig
-    integer :: is
+    integer :: is, nql
+    integer :: jl, ipl, ib, c0, c1, nblk, nal, jb, jv
 #endif
 
     nsubsteps=max(1, ceiling(dt/max_step_length))
@@ -176,10 +177,106 @@
       if (count_act) nact=nact+na
 
 #if CASIM_PT_NQ == 12
+#ifndef CASIM_GPU_NO_COMPACT
+      ! CASIM_GPU_COMPACT (-DCASIM_GPU_NO_COMPACT restores the masked collapse(2) loops): list of the active points,
+      ! ascending (c,k), deterministic (integer counts and an exclusive scan, no atomics). L1 counts per column, L2a scans
+      ! within blocks of LBLK columns, L2b (serial) scans the block sums and sets ws_ltot, L2c adds the block offsets, L3
+      ! writes the entries. The KI kernels below run the unchanged body for list entries jl = 1..na at (k,c) = entry jl, as
+      ! collapse(2) over blocks of 128 entries (a 1-D 'gang vector' loop over jl compiled with one barrier per kernel in
+      ! nvfortran 25.7, the collapse(2) form with none).
+      nblk=(nc+LBLK-1)/LBLK
+      !$acc parallel loop gang vector default(present) private(k, jl)
+      do c=1, nc
+        jl=0
+        do k=1, nz
+          if (ws_act(k,c)) jl=jl+1
+        end do
+        ws_lcnt(c)=jl
+      end do
+      !$acc parallel loop gang vector default(present) private(c, c0, c1, jl)
+      do ib=1, nblk
+        c0=(ib-1)*LBLK+1; c1=min(ib*LBLK, nc); jl=0
+        do c=c0, c1
+          ws_loff(c)=jl; jl=jl+ws_lcnt(c)
+        end do
+        ws_lblk(ib)=jl
+      end do
+      !$acc serial default(present) private(ib, jl, ipl)
+      jl=0
+      do ib=1, nblk
+        ipl=ws_lblk(ib); ws_lblk(ib)=jl; jl=jl+ipl
+      end do
+      ws_ltot=jl
+      !$acc end serial
+      !$acc parallel loop gang vector default(present)
+      do c=1, nc
+        ws_loff(c)=ws_loff(c)+ws_lblk((c-1)/LBLK+1)
+      end do
+      !$acc parallel loop gang vector default(present) private(k, jl)
+      do c=1, nc
+        jl=ws_loff(c)
+        do k=1, nz
+          if (ws_act(k,c)) then
+            jl=jl+1; ws_list(jl)=(c-1)*nz+k
+          end if
+        end do
+      end do
+      !$acc update host(ws_ltot)
+      if (ws_ltot /= na) then
+        call mphys_flag_error(bad_values, 92)   ! list length /= K1's count: no KI kernel runs
+        return
+      end if
+      nal=na
+#ifdef CASIM_GPU_DEBUG
+      ! host assert: strictly ascending, in range, every entry active, length = serial recount of ws_act
+      ! (together: the list is exactly the active set, in ascending (c,k) order)
+      ipl=0
+      do c=1, nc
+        do k=1, nz
+          if (ws_act(k,c)) ipl=ipl+1
+        end do
+      end do
+      if (ipl /= na) print '(A,2I9)', 'CASIMPT_DBG list recount /= na', ipl, na
+      do jl=1, na
+        if (ws_list(jl) < 1 .or. ws_list(jl) > nz*nc) then
+          print '(A,2I9)', 'CASIMPT_DBG list entry out of range', jl, ws_list(jl)
+        else
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+          if (.not. ws_act(k,c)) print '(A,I9,2I6)', 'CASIMPT_DBG list entry not active', jl, k, c
+        end if
+        if (jl > 1) then
+          if (ws_list(jl) <= ws_list(jl-1)) print '(A,3I9)', 'CASIMPT_DBG list not ascending', jl, ws_list(jl-1), ws_list(jl)
+        end if
+      end do
+      if (na == 0) print '(A,I6,A,I6)', 'CASIMPT_LIST chunk with na=0: nc=', nc, ' ncd=', ncd
+#endif
+#ifdef CASIM_GPU_FAULT_LIST_DROP
+      ! deliberate fault: entry na/2 (inside the cloud body) is dropped, the KI kernels run over na-1 entries
+      if (na > 1) then
+        jl=na/2; ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+        print '(A,I8,A,I8,A,2I6,A,3ES12.4)', 'CASIMPT_FAULT drop entry ', jl, ' of ', na, ' (k,c)', k, c, ' qi qs qg', &
+             ws_q(k,c,i_qi), ws_q(k,c,i_qs), ws_q(k,c,i_qg)
+        !$acc serial default(present) private(ib)
+        do ib=jl, na-1
+          ws_list(ib)=ws_list(ib+1)
+        end do
+        !$acc end serial
+        nal=na-1
+      end if
+#endif
+#endif
       ! ---- ice (option 22222). KI0: queries (n > 1), slots and sig zeroed, warm rates into the
       ! slots and sig (revp); KI1: collection (iacc x9, sagg, sbrk); KI2: wetgrowth, hallet_mossop, inuc, saut, ihom,
       ! idep, ensure_saturated, melting (after the rates they read); KI3: ensure_positive pos1-4, sums gpl_18/19/21,
       ! update_q; KIb: condevp (pt_k2b); KIc: 5 queries and the sedimentation fluxes. Active points only.
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig)
 #else
@@ -188,6 +285,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ
@@ -220,6 +318,14 @@
       end do
       ! KI1 in three kernels (iacw sacw saci; raci sacr; gacw gacr gaci gacs sagg sbrk): 255 registers and a spill as
       ! one kernel. Every collection routine reads q and the queries only and writes its own slots, so the split is exact.
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
 #else
@@ -228,6 +334,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ
@@ -245,6 +352,14 @@
           call pt_i_coll1(k, c, stl, ltc, sig, q, ddi, rhol, tkl, tcl)
         end do
       end do
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
 #else
@@ -253,6 +368,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ
@@ -270,6 +386,14 @@
           call pt_i_coll2(k, c, stl, ltc, sig, q, ddi, rhol, tkl, tcl)
         end do
       end do
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, exl, thl, tkl, tcl, ltc)
 #else
@@ -278,6 +402,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ
@@ -295,6 +420,14 @@
           call pt_i_coll3(k, c, stl, ltc, sig, q, ddi, rhol, tkl, tcl)
         end do
       end do
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, pl, exl, thl, tkl, tcl, ltc, q0l, wl)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi, sig, rhol, pl, exl, thl, tkl, tcl, ltc, q0l, wl)
 #else
@@ -303,6 +436,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ
@@ -321,17 +455,27 @@
           call pt_i_thermo(k, c, stl, ltc, sig, q, ddi, rhol, pl, exl, tkl, tcl, q0l, wl)
         end do
       end do
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, nql, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, exl)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
-      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, exl)
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, nql, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, exl)
 #else
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, q, qm, te)
 #endif
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
-          do iq=1, CASIM_PT_NQ
+          nql=CASIM_PT_KI3_NQ   ! KI3 slot bound: NQMAX by default, pt_nq with -DCASIM_GPU_KI3RT (casim_warm_pt.F90)
+          do iq=1, nql
             q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
           end do
           exl=m_exner(k,mc)
@@ -348,11 +492,19 @@
 #ifdef CASIM_GPU_DEBUG
           if (ws_pr(k,c,0) /= 0.0_wp) print '(A,2I6,ES12.4)', 'CASIMPT_DBG slot sink not zero', k, c, ws_pr(k,c,0)
 #endif
-          do iq=1, CASIM_PT_NQ
+          do iq=1, nql
             ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)
           end do
         end do
       end do
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te)
 #else
@@ -361,6 +513,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ
@@ -375,6 +528,14 @@
           end do
         end do
       end do
+#ifndef CASIM_GPU_NO_COMPACT
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv   ! CASIM_GPU_COMPACT: list entry jl (collapse(2) blocks of 128: no barrier, see header)
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, ddi)
 #else
@@ -383,6 +544,7 @@
       do c=1, nc
         do k=1, nz
           if (.not. ws_act(k,c)) cycle
+#endif
           mc=min(c, nm)
           nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
           do iq=1, CASIM_PT_NQ

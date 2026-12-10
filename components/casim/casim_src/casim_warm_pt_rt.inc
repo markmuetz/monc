@@ -253,6 +253,7 @@
   end subroutine pt_k2b
 
   !> update_q (micro_main.F90): q = qmod + tend, then (l_fixneg) non-positive numbers zero number and mass
+  ! WARNING: pt_i_update_q (casim_warm_pt.F90) is the KI3 copy of this routine's 12-slot expansion; keep the two in step.
   subroutine pt_update_q(qm, q, te, l_fix)
     !$acc routine seq
     real(wp), intent(in) :: qm(CASIM_PT_NQ), te(CASIM_PT_NQ)

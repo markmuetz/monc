@@ -80,6 +80,11 @@ module casim_warm_pt
   real(wp), allocatable :: ws_pw(:,:), ws_pc(:,:)
   real(wp), allocatable :: ws_pr(:,:,:)   ! ice: rates (nz, nc, 0:pt_nslot); slot 0 = sink of pairs without a slot
   logical, allocatable :: ws_sig(:,:)      ! ice: l_sigevap of the substep
+  ! CASIM_GPU_COMPACT (ice): list of the active points of a substep, ascending (c,k), built after K1
+  integer, parameter :: LBLK=256           ! columns per block of the offset scan
+  integer, allocatable :: ws_list(:), ws_lcnt(:), ws_loff(:), ws_lblk(:)
+  integer :: ws_ltot=0                     ! list length (device, set by the serial scan; checked against K1's count)
+  !$acc declare create(ws_list, ws_lcnt, ws_loff, ws_lblk, ws_ltot)
   !$acc declare create(ws_q, ws_qm, ws_t, ws_d, ws_f, ws_fo, ws_act, ws_pw, ws_pc, ws_pe, ws_pr, ws_sig)
 
   integer :: pt_cnt(CASIM_PT_NCNT)=0   ! branch counters (-DCASIM_GPU_COUNT builds)
@@ -93,6 +98,15 @@ module casim_warm_pt
 #define CNT(i)
 #endif
 #define PRW(iq,id) ws_pr(k, c, pslot(iq, id))
+! CASIM_GPU_KI3RT (opt-in -DCASIM_GPU_KI3RT; default = compile-time bound NQMAX; -DCASIM_GPU_NO_KI3RT = default): with
+! it, KI3's slot loops (ensure_positive, sums, update_q) use the run-time bound pt_nq (12 in the ice copy). Timings:
+! the constant bound unrolls (KI3 170 regs vs 80) and was +24% on full columns; over the compacted list (CASIM_GPU_COMPACT)
+! the run-time bound is ~28% SLOWER (1.31 vs 1.02 ms). Same statements and order; only the bound expression differs (=12).
+#if defined(CASIM_GPU_KI3RT) && !defined(CASIM_GPU_NO_KI3RT)
+#define CASIM_PT_KI3_NQ pt_nq
+#else
+#define CASIM_PT_KI3_NQ NQMAX
+#endif
 
 contains
 
@@ -101,7 +115,7 @@ contains
   subroutine casim_warm_pt_init(nq, ierr, msg)
     integer, intent(out) :: nq, ierr
     character(len=*), intent(out) :: msg
-    integer :: iqs(NQMAX), iq
+    integer :: iqs(NQMAX), iq, nqd
     logical :: ok
     ierr=0; msg=''; nq=ntotalq
     if (ntotalq < NQW .or. ntotalq > NQMAX) then
@@ -133,6 +147,15 @@ contains
     end if
     pt_nq=ntotalq
     !$acc update device(pt_nq)
+    ! CASIM_GPU_KI3RT: KI3's slot loops are bounded by the DEVICE copy of pt_nq (the dispatcher checks the host copy only):
+    ! read it back once and refuse a mismatch
+    nqd=-1
+    !$acc serial copyout(nqd)
+    nqd=pt_nq
+    !$acc end serial
+    if (nqd /= ntotalq) then
+      ierr=6; write(msg,'(A,I0,A,I0)') 'casim_point_kernels: device pt_nq ', nqd, ' /= ', ntotalq; return
+    end if
     ! CASIM_PT_NQ: the compiled copy the step will run (one line per rank, at init)
     print '(A,A,A,I0,A)', 'CASIMPT_NQ casim_point_kernels runs casim_warm_pt_step_', merge('i', 'w', pt_ice), ' (', ntotalq, &
          ' q slots)'
@@ -302,9 +325,11 @@ contains
     if (ws_nz == nz .and. ws_nc >= nc) return
     if (allocated(ws_q)) deallocate(ws_q, ws_qm, ws_t, ws_d, ws_f, ws_fo, ws_act, ws_pw, ws_pc, ws_pe)
     if (allocated(ws_pr)) deallocate(ws_pr, ws_sig)
+    if (allocated(ws_list)) deallocate(ws_list, ws_lcnt, ws_loff, ws_lblk)
     allocate(ws_q(nz, nc, pt_nq), ws_qm(nz, nc, pt_nq), ws_t(nz, nc, pt_nq), ws_d(nz, nc, pt_nd), ws_f(nz, nc, 10), &
          ws_fo(nz, nc, 5), ws_act(nz, nc), ws_pw(nc, 5), ws_pc(nc, 5), ws_pe(nz, nc, pt_nq))
     if (pt_ice) allocate(ws_pr(nz, nc, 0:pt_nslot), ws_sig(nz, nc))
+    if (pt_ice) allocate(ws_list(nz*nc), ws_lcnt(nc), ws_loff(nc), ws_lblk((nc+LBLK-1)/LBLK))
     ws_nz=nz; ws_nc=nc
   end subroutine ws_alloc
 
@@ -1356,11 +1381,11 @@ contains
     real(wp) :: tt(NQMAX), rexner
     integer :: iq, i
     rexner=1.0/exner
-    do iq=1, NQMAX
+    do iq=1, CASIM_PT_KI3_NQ
       tt(iq)=0.0_wp
     end do
     do i=1, pl_n(il)
-      do iq=1, NQMAX
+      do iq=1, CASIM_PT_KI3_NQ
         tt(iq)=tt(iq)+pt_prr(k, c, iq, pl_id(i, il))*dst
       end do
     end do
@@ -1372,7 +1397,7 @@ contains
     tt(i_th)=tt(i_th)+ &
          (tt(i_qi)+tt(i_qs)+tt(i_qg))*(Ls*(1.0_wp+1.0e-6_wp))/cp *rexner   ! deliberate fault: Ls thermal term
 #endif
-    do iq=1, NQMAX
+    do iq=1, CASIM_PT_KI3_NQ
       te(iq)=te(iq)+tt(iq)
     end do
   end subroutine pt_i_sum
@@ -1516,7 +1541,7 @@ contains
     call pt_i_sum(k, c, dt, exner, 10, te)
     call pt_i_sum(k, c, dt, exner, 11, te)
     call pt_i_sum(k, c, dt, exner, 12, te)
-    call pt_update_q(qm, q, te, .true.)
+    call pt_i_update_q(qm, q, te, .true.)
     if (dg_on) then
       dg1=0.0_wp; dg2=0.0_wp; dg3=0.0_wp
       if (sw_praut) dg1=pt_prr(k, c, rain_params%i_1m, i_praut%id)
@@ -1524,6 +1549,58 @@ contains
       if (sw_prevp) dg3=-1.0 * pt_prr(k, c, rain_params%i_1m, i_prevp%id)
     end if
   end subroutine pt_i_sums
+
+  !> update_q of KI3 (ice copy only): pt_update_q of the 12-slot copy, same statements and order, slot loops bounded by
+  !! CASIM_PT_KI3_NQ (see the CASIM_GPU_KI3RT note at the top). Called only from pt_i_sums.
+  subroutine pt_i_update_q(qm, q, te, l_fix)
+    !$acc routine seq
+    real(wp), intent(in) :: qm(NQMAX), te(NQMAX)
+    real(wp), intent(inout) :: q(NQMAX)
+    logical, intent(in) :: l_fix
+    integer :: iq
+    do iq=1, CASIM_PT_KI3_NQ
+      q(iq)=qm(iq)+te(iq)
+    end do
+    if (l_fix) then
+      do iq=1, CASIM_PT_KI3_NQ
+        if (iq==i_nr .and. q(iq)<=0.0) then
+          if (q(iq) < 0.0 .or. q(i_qr) /= 0.0) then
+            CNT(10)
+          end if
+          q(iq)=0.0
+          q(i_qr)=0.0
+        end if
+        if (iq==i_nl .and. q(iq)<=0.0) then
+          if (q(iq) < 0.0 .or. q(i_ql) /= 0.0) then
+            CNT(9)
+          end if
+          q(iq)=0.0
+          q(i_ql)=0.0
+        end if
+        if (iq==i_ni .and. q(iq)<=0.0) then
+          if (q(iq) < 0.0 .or. q(i_qi) /= 0.0) then
+            CNT(45)
+          end if
+          q(iq)=0.0
+          q(i_qi)=0.0
+        end if
+        if (iq==i_ns .and. q(iq)<=0.0) then
+          if (q(iq) < 0.0 .or. q(i_qs) /= 0.0) then
+            CNT(46)
+          end if
+          q(iq)=0.0
+          q(i_qs)=0.0
+        end if
+        if (iq==i_ng .and. q(iq)<=0.0) then
+          if (q(iq) < 0.0 .or. q(i_qg) /= 0.0) then
+            CNT(47)
+          end if
+          q(iq)=0.0
+          q(i_qg)=0.0
+        end if
+      end do
+    end if
+  end subroutine pt_i_update_q
 
   !> Queries of the 5 species (q numbers may be rewritten) and their sedimentation fluxes into ws_f / ws_fo
   subroutine pt_i_qflux(k, c, nz, q, rho)

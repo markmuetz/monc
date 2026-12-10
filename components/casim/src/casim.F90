@@ -888,6 +888,9 @@ contains
              casim_monc_dgs%dqi, casim_monc_dgs%dqs, casim_monc_dgs%dqg)
       end do
     end associate
+#ifdef CASIM_GPU_DGCK
+    if (gl_dg .and. .not. l_warm) call casim_dgck(current_state%timestep)
+#endif
     call mphys_report_flagged()
   end subroutine gpu_casim_timestep
 
@@ -1173,6 +1176,105 @@ contains
     end do
   end subroutine casim_point_chunk
 
+#ifdef CASIM_GPU_DGCK
+  !> CASIM_GPU_DGCK (debug builds only): after every step, per ice diagnostic field (the 23 level fields of
+  !! casim_ice_dg_kernel and precip, SurfaceSnowR, SurfaceGraupR), the count of non-zero elements, a position-weighted
+  !! sum (value * (k + 1000 j + 1000000 i), double; unique weights only while k < 1000 and j < 1000) and an exact integer
+  !! hash over the bit patterns (h = ieor(ishftc(h, 7), bits * p), p = 1 + linear position), both serial in a fixed order
+  !! on the host: the sum sees a systematic misplacement, the hash any changed bit at any position. Compare lines only
+  !! between builds with the same flags. First call: the 23 lon flags.
+  subroutine casim_dgck(ts)
+    integer, intent(in) :: ts
+    logical, save :: first=.true.
+    if (first) then
+      first=.false.
+      print '(A,23(1X,L1))', 'CASIMPT_DGLON phomc..psedg,dqi,dqs,dqg:', &
+           casdiags%l_phomc, casdiags%l_pinuc, casdiags%l_pidep, casdiags%l_piacw, casdiags%l_pisub, casdiags%l_pimlt, &
+           casdiags%l_psedi, casdiags%l_psmlt, casdiags%l_psaut, casdiags%l_psaci, casdiags%l_psacw, casdiags%l_psacr, &
+           casdiags%l_pssub, casdiags%l_psdep, casdiags%l_pseds, casdiags%l_pgacw, casdiags%l_pgacs, casdiags%l_pgmlt, &
+           casdiags%l_pgsub, casdiags%l_psedg, casdiags%l_dqi, casdiags%l_dqs, casdiags%l_dqg
+    end if
+    if (allocated(casim_monc_dgs%phomc)) then; call casim_dgck3('phomc', casim_monc_dgs%phomc, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' phomc unallocated'; end if
+    if (allocated(casim_monc_dgs%pinuc)) then; call casim_dgck3('pinuc', casim_monc_dgs%pinuc, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pinuc unallocated'; end if
+    if (allocated(casim_monc_dgs%pidep)) then; call casim_dgck3('pidep', casim_monc_dgs%pidep, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pidep unallocated'; end if
+    if (allocated(casim_monc_dgs%piacw)) then; call casim_dgck3('piacw', casim_monc_dgs%piacw, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' piacw unallocated'; end if
+    if (allocated(casim_monc_dgs%pisub)) then; call casim_dgck3('pisub', casim_monc_dgs%pisub, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pisub unallocated'; end if
+    if (allocated(casim_monc_dgs%pimlt)) then; call casim_dgck3('pimlt', casim_monc_dgs%pimlt, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pimlt unallocated'; end if
+    if (allocated(casim_monc_dgs%psedi)) then; call casim_dgck3('psedi', casim_monc_dgs%psedi, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psedi unallocated'; end if
+    if (allocated(casim_monc_dgs%psmlt)) then; call casim_dgck3('psmlt', casim_monc_dgs%psmlt, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psmlt unallocated'; end if
+    if (allocated(casim_monc_dgs%psaut)) then; call casim_dgck3('psaut', casim_monc_dgs%psaut, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psaut unallocated'; end if
+    if (allocated(casim_monc_dgs%psaci)) then; call casim_dgck3('psaci', casim_monc_dgs%psaci, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psaci unallocated'; end if
+    if (allocated(casim_monc_dgs%psacw)) then; call casim_dgck3('psacw', casim_monc_dgs%psacw, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psacw unallocated'; end if
+    if (allocated(casim_monc_dgs%psacr)) then; call casim_dgck3('psacr', casim_monc_dgs%psacr, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psacr unallocated'; end if
+    if (allocated(casim_monc_dgs%pssub)) then; call casim_dgck3('pssub', casim_monc_dgs%pssub, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pssub unallocated'; end if
+    if (allocated(casim_monc_dgs%psdep)) then; call casim_dgck3('psdep', casim_monc_dgs%psdep, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psdep unallocated'; end if
+    if (allocated(casim_monc_dgs%pseds)) then; call casim_dgck3('pseds', casim_monc_dgs%pseds, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pseds unallocated'; end if
+    if (allocated(casim_monc_dgs%pgacw)) then; call casim_dgck3('pgacw', casim_monc_dgs%pgacw, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pgacw unallocated'; end if
+    if (allocated(casim_monc_dgs%pgacs)) then; call casim_dgck3('pgacs', casim_monc_dgs%pgacs, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pgacs unallocated'; end if
+    if (allocated(casim_monc_dgs%pgmlt)) then; call casim_dgck3('pgmlt', casim_monc_dgs%pgmlt, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pgmlt unallocated'; end if
+    if (allocated(casim_monc_dgs%pgsub)) then; call casim_dgck3('pgsub', casim_monc_dgs%pgsub, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' pgsub unallocated'; end if
+    if (allocated(casim_monc_dgs%psedg)) then; call casim_dgck3('psedg', casim_monc_dgs%psedg, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' psedg unallocated'; end if
+    if (allocated(casim_monc_dgs%dqi)) then; call casim_dgck3('dqi', casim_monc_dgs%dqi, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' dqi unallocated'; end if
+    if (allocated(casim_monc_dgs%dqs)) then; call casim_dgck3('dqs', casim_monc_dgs%dqs, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' dqs unallocated'; end if
+    if (allocated(casim_monc_dgs%dqg)) then; call casim_dgck3('dqg', casim_monc_dgs%dqg, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' dqg unallocated'; end if
+    if (allocated(casim_monc_dgs%precip)) then; call casim_dgck2('precip', casim_monc_dgs%precip, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' precip unallocated'; end if
+    if (allocated(casim_monc_dgs%SurfaceSnowR)) then; call casim_dgck2('SurfaceSnowR', casim_monc_dgs%SurfaceSnowR, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' SurfaceSnowR unallocated'; end if
+    if (allocated(casim_monc_dgs%SurfaceGraupR)) then; call casim_dgck2('SurfaceGraupR', casim_monc_dgs%SurfaceGraupR, ts); else; print '(A,I0,A)', 'CASIMPT_DGCK ', ts, ' SurfaceGraupR unallocated'; end if
+  end subroutine casim_dgck
+
+  subroutine casim_dgck3(nm, a, ts)
+    character(len=*), intent(in) :: nm
+    real, intent(inout) :: a(:,:,:)
+    integer, intent(in) :: ts
+    real(kind=8) :: sw
+    integer(kind=8) :: h, p
+    integer :: i, j, k, n
+    !$acc update self(a) if_present
+    sw=0.0d0; n=0; h=0_8; p=0_8
+    do i=1, size(a, 3)
+      do j=1, size(a, 2)
+        do k=1, size(a, 1)
+          if (a(k, j, i) /= 0.0) n=n+1
+          sw=sw+real(a(k, j, i), 8)*real(k+1000*j+1000000*i, 8)
+          p=p+1_8; h=ieor(ishftc(h, 7), dgck_bits(a(k, j, i))*p)
+        end do
+      end do
+    end do
+    print '(A,I0,1X,A,1X,I0,1X,ES26.17E3,1X,I0)', 'CASIMPT_DGCK ', ts, nm, n, sw, h
+  end subroutine casim_dgck3
+
+  subroutine casim_dgck2(nm, a, ts)
+    character(len=*), intent(in) :: nm
+    real, intent(inout) :: a(:,:)
+    integer, intent(in) :: ts
+    real(kind=8) :: sw
+    integer(kind=8) :: h, p
+    integer :: i, j, n
+    !$acc update self(a) if_present
+    sw=0.0d0; n=0; h=0_8; p=0_8
+    do i=1, size(a, 2)
+      do j=1, size(a, 1)
+        if (a(j, i) /= 0.0) n=n+1
+        sw=sw+real(a(j, i), 8)*real(j+1000*i, 8)
+        p=p+1_8; h=ieor(ishftc(h, 7), dgck_bits(a(j, i))*p)
+      end do
+    end do
+    print '(A,I0,1X,A,1X,I0,1X,ES26.17E3,1X,I0)', 'CASIMPT_DGCK ', ts, nm, n, sw, h
+  end subroutine casim_dgck2
+
+  !> The bit pattern of a default real as a non-negative integer below 2**32 (a 64-bit real is folded: low xor high
+  !! word), so bits * position (position < 2**31) stays below 2**63: no integer overflow in the hash.
+  integer(kind=8) function dgck_bits(x)
+    real, intent(in) :: x
+    integer(kind=8), parameter :: m32=4294967295_8
+    if (storage_size(x) == 32) then
+      dgck_bits=iand(int(transfer(x, 0_4), 8), m32)
+    else
+      dgck_bits=iand(ieor(transfer(x, 0_8), ishft(transfer(x, 0_8), -32)), m32)
+    end if
+  end function dgck_bits
+#endif
+
   !> After casim_column_kernel, for the same chunk: the ice diagnostics of its columns (col_dg slots 9-28, the ice
   !! tendencies, surface snow and graupel) into casim_monc_dgs, as populate_casim_monc_dg does for ice
   subroutine casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, pt, l_snow, l_graup, l_precip, lon, dg_precip, &
@@ -1190,6 +1292,58 @@ contains
     xqi=cs_i_qi; xqs=cs_i_qs; xqg=cs_i_qg
     nzc=kle-kls+1
     if (pt) then
+#ifndef CASIM_GPU_NO_DGPT
+    ! CASIM_GPU_DGPT (-DCASIM_GPU_NO_DGPT restores the one-thread-per-column kernel below): the surface values
+    ! in one kernel over columns (statements and nesting verbatim), then the 23 level copies in one kernel over (column, level)
+    ! with the level innermost. Copies only (and the one unchanged precip add): values bitwise those of the old kernel.
+    !$acc parallel loop gang vector default(present)
+    do cc=1, nc
+      c=c0+cc-1
+      j=ys+mod(c-1, nyi); i=xs+(c-1)/nyi
+      jl=j-ys+1; il2=i-xs+1
+      if (l_snow) then
+        dg_ssnow(jl, il2)=pk_surf(cc,3)
+        if (l_precip) dg_precip(jl, il2)=real(pk_surf(cc,2))+real(pk_surf(cc,3))   ! single add, as the CPU path
+      end if
+      if (l_graup) dg_sgraup(jl, il2)=pk_surf(cc,4)
+    end do
+    !$acc parallel loop gang vector collapse(2) default(present) copyin(lon) private(c, j, i, jl, il2, k)
+    do cc=1, nc
+      do kc=1, nzc
+        c=c0+cc-1
+        j=ys+mod(c-1, nyi); i=xs+(c-1)/nyi
+        jl=j-ys+1; il2=i-xs+1
+        k=kc+kls-1
+        if (lon(1)) dg_phomc(k, jl, il2)=pk_dg(kc, cc, 9)
+        if (lon(2)) dg_pinuc(k, jl, il2)=pk_dg(kc, cc, 10)
+#ifdef CASIM_GPU_FAULT_DG_LEVEL
+        if (lon(3)) dg_pidep(k, jl, il2)=pk_dg(min(kc+1, nzc), cc, 11)   ! deliberate fault: level shifted by one
+#else
+        if (lon(3)) dg_pidep(k, jl, il2)=pk_dg(kc, cc, 11)
+#endif
+          if (lon(4)) dg_piacw(k, jl, il2)=pk_dg(kc, cc, 12)
+          if (lon(5)) dg_pisub(k, jl, il2)=pk_dg(kc, cc, 13)
+          if (lon(6)) dg_pimlt(k, jl, il2)=pk_dg(kc, cc, 14)
+          if (lon(7)) dg_psedi(k, jl, il2)=pk_dg(kc, cc, 15)
+          if (lon(8)) dg_psmlt(k, jl, il2)=pk_dg(kc, cc, 16)
+          if (lon(9)) dg_psaut(k, jl, il2)=pk_dg(kc, cc, 17)
+          if (lon(10)) dg_psaci(k, jl, il2)=pk_dg(kc, cc, 18)
+          if (lon(11)) dg_psacw(k, jl, il2)=pk_dg(kc, cc, 19)
+          if (lon(12)) dg_psacr(k, jl, il2)=pk_dg(kc, cc, 20)
+          if (lon(13)) dg_pssub(k, jl, il2)=pk_dg(kc, cc, 21)
+          if (lon(14)) dg_psdep(k, jl, il2)=pk_dg(kc, cc, 22)
+          if (lon(15)) dg_pseds(k, jl, il2)=pk_dg(kc, cc, 23)
+          if (lon(16)) dg_pgacw(k, jl, il2)=pk_dg(kc, cc, 24)
+          if (lon(17)) dg_pgacs(k, jl, il2)=pk_dg(kc, cc, 25)
+          if (lon(18)) dg_pgmlt(k, jl, il2)=pk_dg(kc, cc, 26)
+          if (lon(19)) dg_pgsub(k, jl, il2)=pk_dg(kc, cc, 27)
+          if (lon(20)) dg_psedg(k, jl, il2)=pk_dg(kc, cc, 28)
+          if (lon(21)) dg_dqi(k, jl, il2)=pk_tend(kc, cc, xqi)
+          if (lon(22)) dg_dqs(k, jl, il2)=pk_tend(kc, cc, xqs)
+          if (lon(23)) dg_dqg(k, jl, il2)=pk_tend(kc, cc, xqg)
+      end do
+    end do
+#else
     !$acc parallel loop gang vector vector_length(64) default(present) copyin(lon)
     do cc=1, nc
       c=c0+cc-1
@@ -1227,6 +1381,7 @@ contains
         if (lon(23)) dg_dqg(k, jl, il2)=pk_tend(kc, cc, xqg)
       end do
     end do
+#endif
       return
     end if
     !$acc parallel loop gang vector vector_length(64) default(present) copyin(lon)
