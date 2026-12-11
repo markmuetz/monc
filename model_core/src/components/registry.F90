@@ -9,7 +9,8 @@ module registry_mod
        c_contains, c_add_generic, c_add_string, c_free, c_get_iterator, c_has_next, c_next_mapentry, mapentry_type
   use monc_component_mod, only : component_descriptor_type, component_field_value_type, component_field_information_type, &
        FINALISATION_PRIORITY_INDEX, INIT_PRIORITY_INDEX, TIMESTEP_PRIORITY_INDEX, &
-       pointer_wrapper_value_type, pointer_wrapper_info_type, pointer_wrapper_init_type, pointer_wrapper_timestep_type, pointer_wrapper_finalisation_type
+       pointer_wrapper_value_type, pointer_wrapper_info_type, pointer_wrapper_init_type, pointer_wrapper_timestep_type, pointer_wrapper_finalisation_type, &
+       component_initialisation, component_timestep, component_finalisation
   use conversions_mod, only : conv_to_string
   use state_mod, only : model_state_type
   use optionsdatabase_mod, only : options_has_key, options_get_string, options_get_logical, options_get_array_size
