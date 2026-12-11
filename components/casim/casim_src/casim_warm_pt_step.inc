@@ -37,6 +37,10 @@
     logical :: ltc, sig
     integer :: is, nql
     integer :: jl, ipl, ib, c0, c1, nblk, nal, jb, jv
+#if defined(CASIM_PT_PRM) && defined(CASIM_GPU_COUNT)
+    integer :: jw
+    integer(8) :: iw1, iw2
+#endif
 #endif
 
     nsubsteps=max(1, ceiling(dt/max_step_length))
@@ -71,6 +75,9 @@
             do iq=0, pt_nslot
               ws_pr(k,c,iq)=qnan
             end do
+#ifdef CASIM_PT_PRM
+            ws_pm(k,c,1)=-1; ws_pm(k,c,2)=-1   ! every bit set, so a point whose clear did not run reads the NaN slots
+#endif
             ws_sig(k,c)=.true.
             if (k == 1) then
               do iq=3, 5
@@ -305,9 +312,19 @@
               ws_d(k,c,iq)=ddi(iq)
             end do
           end if
+#ifdef CASIM_PT_PRM
+#ifndef CASIM_GPU_FAULT_PRM_CLR
+          ws_pm(k,c,1)=0; ws_pm(k,c,2)=0   ! no slot written yet (V = +0.0_wp, the value of the zeroing without the mask)
+#else
+          if (ws_pm(k,c,1) /= 0 .or. ws_pm(k,c,2) /= 0) then   ! deliberate fault: no clear; count points with stale bits
+            CNT(62)
+          end if
+#endif
+#else
           do iq=0, pt_nslot
             ws_pr(k,c,iq)=0.0_wp
           end do
+#endif
           stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
           call pt_i_warm(k, c, nzl, stl, m_rho(k,mc), m_p(k,mc), m_exner(k,mc), q_in(k,c,i_th), q, ddi, sig)
           ws_sig(k,c)=sig
@@ -455,6 +472,29 @@
           call pt_i_thermo(k, c, stl, ltc, sig, q, ddi, rhol, pl, exl, tkl, tcl, q0l, wl)
         end do
       end do
+#if defined(CASIM_PT_PRM) && defined(CASIM_GPU_COUNT) && !defined(CASIM_GPU_NO_COMPACT)
+      ! mask activity (CASIM_GPU_COUNT only), at KI3 entry: 57 = set bits summed over the active points, 58 = points;
+      ! 59 = bits of the union over each 32 consecutive list entries (warp proxy f), 60 = groups. Reads ws_pm only.
+      !$acc parallel loop gang vector collapse(2) default(present) private(c, k, jl, ipl, jw, iw1, iw2)
+      do jb=1, (nal+127)/128
+        do jv=1, 128
+          jl=(jb-1)*128+jv
+          if (jl > nal) cycle
+          ipl=ws_list(jl); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+          call pt_cnt_add_n(57, int(popcnt(ws_pm(k,c,1))+popcnt(ws_pm(k,c,2))))
+          CNT(58)
+          if (mod(jl-1, 32) == 0) then
+            iw1=0; iw2=0
+            do jw=jl, min(jl+31, nal)
+              ipl=ws_list(jw); c=(ipl-1)/nz+1; k=ipl-(c-1)*nz
+              iw1=ior(iw1, ws_pm(k,c,1)); iw2=ior(iw2, ws_pm(k,c,2))
+            end do
+            call pt_cnt_add_n(59, int(popcnt(iw1)+popcnt(iw2)))
+            CNT(60)
+          end if
+        end do
+      end do
+#endif
 #ifndef CASIM_GPU_NO_COMPACT
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(c, k, jl, ipl, iq, nql, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, exl)
       do jb=1, (nal+127)/128
@@ -490,7 +530,11 @@
             end do
           end if
 #ifdef CASIM_GPU_DEBUG
+#ifdef CASIM_PT_PRM
+          if (pt_prv(k,c,0) /= 0.0_wp) print '(A,2I6,ES12.4)', 'CASIMPT_DBG slot sink not zero', k, c, pt_prv(k,c,0)
+#else
           if (ws_pr(k,c,0) /= 0.0_wp) print '(A,2I6,ES12.4)', 'CASIMPT_DBG slot sink not zero', k, c, ws_pr(k,c,0)
+#endif
 #endif
           do iq=1, nql
             ws_q(k,c,iq)=q(iq); ws_t(k,c,iq)=te(iq)

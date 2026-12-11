@@ -48,7 +48,18 @@ module casim_warm_pt
   integer :: pt_nq=0                   ! run-time nq (= ntotalq), set at init; the step runs the compiled copy with CASIM_PT_NQ = pt_nq
   !$acc declare create(pt_nq)
   integer, parameter :: P_AUT=1, P_ACW=2, P_ACR=3, P_EVP=4   ! gpl_18 order
+! Written mask: per-point written mask ws_pm for the ice rate slots; -DCASIM_GPU_NO_PRMASK = every slot zeroed instead.
+#ifndef CASIM_GPU_NO_PRMASK
+#define CASIM_PT_PRM
+#endif
+#if (defined(CASIM_GPU_FAULT_PRM_CLR) || defined(CASIM_GPU_FAULT_PRM_SET)) && !defined(CASIM_PT_PRM)
+#error "CASIM_GPU_FAULT_PRM_CLR / CASIM_GPU_FAULT_PRM_SET need the mask: no -DCASIM_GPU_NO_PRMASK"
+#endif
+#ifdef CASIM_PT_PRM
+  integer, parameter, public :: CASIM_PT_NCNT=62   ! 57-60 activity at KI3 entry, 61-62 deliberate faults
+#else
   integer, parameter, public :: CASIM_PT_NCNT=56
+#endif
   ! ice: slots of (q slot, process id) pairs written by the point routines, process lists (gpl_*) of
   ! ensure_saturated / ensure_positive / sum_procs: 1 gpl_1, 2 gpl_2, 3 gpl_3, 4 gpl_5, 5 gpl_6, 6 gpl_8, 7 gpl_9,
   ! 8 gpl_11, 9 gpl_12, 10 gpl_18, 11 gpl_19, 12 gpl_21
@@ -79,6 +90,10 @@ module casim_warm_pt
   logical, allocatable :: ws_fo(:,:,:), ws_act(:,:)
   real(wp), allocatable :: ws_pw(:,:), ws_pc(:,:)
   real(wp), allocatable :: ws_pr(:,:,:)   ! ice: rates (nz, nc, 0:pt_nslot); slot 0 = sink of pairs without a slot
+#ifdef CASIM_PT_PRM
+  integer(8), allocatable :: ws_pm(:,:,:)  ! ice: slot s written in this substep = bit mod(s,64) of word s/64+1 (nz, nc, 2)
+  !$acc declare create(ws_pm)
+#endif
   logical, allocatable :: ws_sig(:,:)      ! ice: l_sigevap of the substep
   ! CASIM_GPU_COMPACT (ice): list of the active points of a substep, ascending (c,k), built after K1
   integer, parameter :: LBLK=256           ! columns per block of the offset scan
@@ -97,7 +112,12 @@ module casim_warm_pt
 #else
 #define CNT(i)
 #endif
-#define PRW(iq,id) ws_pr(k, c, pslot(iq, id))
+! PRWS(iq, id, x): rate x into the slot of (iq, id). store and set the slot's bit (pt_prw); ref: the plain store.
+#ifdef CASIM_PT_PRM
+#define PRWS(iq,id,x) call pt_prw(k, c, pslot(iq, id), real(x, wp))
+#else
+#define PRWS(iq,id,x) ws_pr(k, c, pslot(iq, id))=x
+#endif
 ! CASIM_GPU_KI3RT (opt-in -DCASIM_GPU_KI3RT; default = compile-time bound NQMAX; -DCASIM_GPU_NO_KI3RT = default): with
 ! it, KI3's slot loops (ensure_positive, sums, update_q) use the run-time bound pt_nq (12 in the ice copy). Timings:
 ! the constant bound unrolls (KI3 170 regs vs 80) and was +24% on full columns; over the compacted list (CASIM_GPU_COMPACT)
@@ -318,6 +338,14 @@ contains
     !$acc atomic update
     pt_cnt(i)=pt_cnt(i)+1
   end subroutine pt_cnt_add
+#ifdef CASIM_PT_PRM
+  subroutine pt_cnt_add_n(i, n)
+    !$acc routine seq
+    integer, intent(in) :: i, n
+    !$acc atomic update
+    pt_cnt(i)=pt_cnt(i)+n
+  end subroutine pt_cnt_add_n
+#endif
 #endif
 
   subroutine ws_alloc(nz, nc)
@@ -325,10 +353,22 @@ contains
     if (ws_nz == nz .and. ws_nc >= nc) return
     if (allocated(ws_q)) deallocate(ws_q, ws_qm, ws_t, ws_d, ws_f, ws_fo, ws_act, ws_pw, ws_pc, ws_pe)
     if (allocated(ws_pr)) deallocate(ws_pr, ws_sig)
+#ifdef CASIM_PT_PRM
+    if (allocated(ws_pm)) deallocate(ws_pm)
+#endif
     if (allocated(ws_list)) deallocate(ws_list, ws_lcnt, ws_loff, ws_lblk)
     allocate(ws_q(nz, nc, pt_nq), ws_qm(nz, nc, pt_nq), ws_t(nz, nc, pt_nq), ws_d(nz, nc, pt_nd), ws_f(nz, nc, 10), &
          ws_fo(nz, nc, 5), ws_act(nz, nc), ws_pw(nc, 5), ws_pc(nc, 5), ws_pe(nz, nc, pt_nq))
     if (pt_ice) allocate(ws_pr(nz, nc, 0:pt_nslot), ws_sig(nz, nc))
+#ifdef CASIM_PT_PRM
+    if (pt_ice) allocate(ws_pm(nz, nc, 2))
+#ifdef CASIM_GPU_FAULT_PRM_CLR
+    if (pt_ice) then   ! deliberate fault: KI0 never clears the mask; zero it once here so the stale bits are deterministic
+      ws_pm=0
+      !$acc update device(ws_pm)
+    end if
+#endif
+#endif
     if (pt_ice) allocate(ws_list(nz*nc), ws_lcnt(nc), ws_loff(nc), ws_lblk((nc+LBLK-1)/LBLK))
     ws_nz=nz; ws_nc=nc
   end subroutine ws_alloc
@@ -439,11 +479,39 @@ contains
     integer :: s
     s=pslot(iq, id)
     if (s > 0) then
+#ifdef CASIM_PT_PRM
+      pt_prr=pt_prv(k, c, s)
+#else
       pt_prr=ws_pr(k, c, s)
+#endif
     else
       pt_prr=0.0_wp
     end if
   end function pt_prr
+#ifdef CASIM_PT_PRM
+
+  !> value of slot s, V = ws_pr if the slot's bit is set, else +0.0_wp (the value KI0 stored without the mask)
+  real(wp) function pt_prv(k, c, s)
+    !$acc routine seq
+    integer, intent(in) :: k, c, s
+    if (btest(ws_pm(k, c, s/64+1), mod(s, 64))) then
+      pt_prv=ws_pr(k, c, s)
+    else
+      pt_prv=0.0_wp
+    end if
+  end function pt_prv
+
+  !> store x in slot s and set its bit (the mask goes through memory)
+  subroutine pt_prw(k, c, s, x)
+    !$acc routine seq
+    integer, intent(in) :: k, c, s
+    real(wp), intent(in) :: x
+    integer :: w
+    w=s/64+1
+    ws_pm(k, c, w)=ibset(ws_pm(k, c, w), mod(s, 64))
+    ws_pr(k, c, s)=x
+  end subroutine pt_prw
+#endif
 
   !> inuc (ice_nucleation.F90), iopt_inuc 0 (default case), cf = 1, no aerosol
   subroutine pt_i_inuc(k, c, dt, lTcold, q, rho, p, exner)
@@ -515,14 +583,14 @@ contains
         if (dnumber > ni_tidy) then
           CNT(21)
           dmass=cloud_mass*dnumber/cloud_number
-          PRW(i_qi, i_inuc%id)=dmass
+          PRWS(i_qi, i_inuc%id, dmass)
           if (l_2mi) then
-            PRW(i_ni, i_inuc%id)=dnumber
+            PRWS(i_ni, i_inuc%id, dnumber)
           end if
           if (cloud_params%l_2m) then
-            PRW(i_nl, i_inuc%id)=-dnumber
+            PRWS(i_nl, i_inuc%id, -dnumber)
           end if
-          PRW(i_ql, i_inuc%id)=-dmass
+          PRWS(i_ql, i_inuc%id, -dmass)
         end if
       end if
     end if
@@ -561,13 +629,13 @@ contains
           end if
           if (dmass*dt > thresh_small(i_qs)) then
             CNT(22)
-            PRW(i_qi, i_saut%id)=-dmass
-            PRW(i_qs, i_saut%id)=dmass
+            PRWS(i_qi, i_saut%id, -dmass)
+            PRWS(i_qs, i_saut%id, dmass)
             if (ice_params%l_2m) then
-              PRW(i_ni, i_saut%id)=-dnumber
+              PRWS(i_ni, i_saut%id, -dnumber)
             end if
             if (snow_params%l_2m) then
-              PRW(i_ns, i_saut%id)=dnumber
+              PRWS(i_ns, i_saut%id, dnumber)
             end if
           end if
         end if
@@ -780,19 +848,19 @@ contains
           if (params_Z%l_2m) dnumber_Z = dnumber_Z * overlap_cf
         endif
         CNT(23)
-        PRW(params_Y%i_1m, iproc)=dmass_Y
+        PRWS(params_Y%i_1m, iproc, dmass_Y)
         if (params_Y%l_2m) then
-          PRW(params_Y%i_2m, iproc)=dnumber_Y
+          PRWS(params_Y%i_2m, iproc, dnumber_Y)
         end if
-        PRW(params_X%i_1m, iproc)=dmass_X
+        PRWS(params_X%i_1m, iproc, dmass_X)
         if (params_X%l_2m) then
-          PRW(params_X%i_2m, iproc)=dnumber_X
+          PRWS(params_X%i_2m, iproc, dnumber_X)
         end if
         if (l_alternate_Z) then
           CNT(24)
-          PRW(Zi_1m, iproc)=dmass_Z
+          PRWS(Zi_1m, iproc, dmass_Z)
           if (l_Zi_2m) then
-            PRW(Zi_2m, iproc)=dnumber_Z
+            PRWS(Zi_2m, iproc, dnumber_Z)
           end if
         end if
       end if
@@ -844,18 +912,18 @@ contains
             if (pgaci + pgacs > 0.0) then
               CNT(25)
               dmass=pgacs_dry * cf_graupel !convert back to gridbox mean
-              PRW(graupel_params%i_1m, i_gacs%id)=dmass
-              PRW(snow_params%i_1m, i_gacs%id)=-dmass
+              PRWS(graupel_params%i_1m, i_gacs%id, dmass)
+              PRWS(snow_params%i_1m, i_gacs%id, -dmass)
               if (snow_params%l_2m) then
                 dnumber=pt_prr(k, c, snow_params%i_2m, i_gacs%id)*sdryfac
-                PRW(snow_params%i_2m, i_gacs%id)=dnumber
+                PRWS(snow_params%i_2m, i_gacs%id, dnumber)
               end if
               dmass=pgaci_dry * cf_graupel !convert back to gridbox mean
-              PRW(graupel_params%i_1m, i_gaci%id)=dmass
-              PRW(ice_params%i_1m, i_gaci%id)=-dmass
+              PRWS(graupel_params%i_1m, i_gaci%id, dmass)
+              PRWS(ice_params%i_1m, i_gaci%id, -dmass)
               if (ice_params%l_2m) then
                 dnumber=pt_prr(k, c, ice_params%i_2m, i_gaci%id)*idryfac
-                PRW(ice_params%i_2m, i_gaci%id)=dnumber
+                PRWS(ice_params%i_2m, i_gaci%id, dnumber)
               end if
             end if
           else ! Wet growth mode so recalculate gacr, gshd
@@ -864,15 +932,15 @@ contains
               dmass=(pgacr+pgwet-pgacsum) * cf_graupel !convert back to gridbox mean
               if (dmass > 0.0) then
                 CNT(26)
-                PRW(graupel_params%i_1m, i_gacr%id)=dmass
-                PRW(rain_params%i_1m, i_gacr%id)=-dmass
+                PRWS(graupel_params%i_1m, i_gacr%id, dmass)
+                PRWS(rain_params%i_1m, i_gacr%id, -dmass)
               else
                 CNT(27)
                 dmass=min(pgacw * cf_graupel, -1.0*dmass)
-                PRW(rain_params%i_1m, i_gshd%id)=dmass
+                PRWS(rain_params%i_1m, i_gshd%id, dmass)
                 if (rain_params%l_2m) then
                   dnumber=dmass/(rain_params%c_x*DR_melt**3)
-                  PRW(rain_params%i_2m, i_gshd%id)=dnumber
+                  PRWS(rain_params%i_2m, i_gshd%id, dnumber)
                 end if
               end if
             end if
@@ -907,7 +975,7 @@ contains
              Eff*lam**(-(4.0 + 2.0*mu + snow_params%b_x))
         dnumber=-1.0 * q(i_ns) *                                 &
              min( -dnumber*dt/q(i_ns), 0.5  )/dt
-        PRW(snow_params%i_2m, i_sagg%id)=dnumber
+        PRWS(snow_params%i_2m, i_sagg%id, dnumber)
       end if
     end if
   end subroutine pt_i_sagg
@@ -931,7 +999,7 @@ contains
         if (Dm > DSbrk) then ! Mean size exceeds threshold
           CNT(28)
           dnumber=(Dm/DSbrk - 1.0)**snow_params%d_x * num / tau_sbrk
-          PRW(snow_params%i_2m, i_sbrk%id)=dnumber
+          PRWS(snow_params%i_2m, i_sbrk%id, dnumber)
         end if
       end if
     end if
@@ -973,15 +1041,15 @@ contains
           dmass_s=dnumber_s * M0_hallet_mossop * overlap_cfsnow ! convert back to grid mean
           dnumber_g=dnumber_g * overlap_cfgraupel  ! convert back to grid mean
           dnumber_s=dnumber_s * overlap_cfsnow  ! convert back to grid mean
-          PRW(ice_params%i_1m, i_ihal%id)=dmass_g + dmass_s
-          PRW(ice_params%i_2m, i_ihal%id)=dnumber_g + dnumber_s
+          PRWS(ice_params%i_1m, i_ihal%id, dmass_g + dmass_s)
+          PRWS(ice_params%i_2m, i_ihal%id, dnumber_g + dnumber_s)
           if (sacw > 0.0) then
-            PRW(snow_params%i_1m, i_ihal%id)=-dmass_s
-            PRW(snow_params%i_2m, i_ihal%id)=0.0
+            PRWS(snow_params%i_1m, i_ihal%id, -dmass_s)
+            PRWS(snow_params%i_2m, i_ihal%id, 0.0)
           end if
           if (gacw > 0.0) then
-            PRW(graupel_params%i_1m, i_ihal%id)=-dmass_g
-            PRW(graupel_params%i_2m, i_ihal%id)=0.0
+            PRWS(graupel_params%i_1m, i_ihal%id, -dmass_g)
+            PRWS(graupel_params%i_2m, i_ihal%id, 0.0)
           end if
         end if
       end if
@@ -1024,13 +1092,13 @@ contains
 #ifdef CASIM_GPU_FAULT_HOMR
         dmass=dmass*(1.0_wp+1.0e-6_wp)   ! deliberate fault: homr (gpl_21 group)
 #endif
-        PRW(i_qr, i_homr%id) = -dmass
-        PRW(i_qg, i_homr%id) = dmass
+        PRWS(i_qr, i_homr%id, -dmass)
+        PRWS(i_qg, i_homr%id, dmass)
         if (rain_params%l_2m) then
-          PRW(i_nr, i_homr%id) = -dnumber
+          PRWS(i_nr, i_homr%id, -dnumber)
         end if
         if (graupel_params%l_2m) then
-          PRW(i_ng, i_homr%id) = dnumber
+          PRWS(i_ng, i_homr%id, dnumber)
         end if
       end if
     end if
@@ -1085,12 +1153,12 @@ contains
             dnumberi=min(dnumber*0.90, max(min_homog_ni, dnumberi))
           endif
         endif
-        PRW(i_ql, i_homc%id)=-dmass
-        PRW(i_qi, i_homc%id)=dmass
+        PRWS(i_ql, i_homc%id, -dmass)
+        PRWS(i_qi, i_homc%id, dmass)
         if (cloud_params%l_2m) then
-          PRW(i_nl, i_homc%id)=-dnumber
+          PRWS(i_nl, i_homc%id, -dnumber)
           if (ice_params%l_2m) then
-            PRW(i_ni, i_homc%id)=dnumberi
+            PRWS(i_ni, i_homc%id, dnumberi)
           end if
         end if
       end if
@@ -1155,9 +1223,20 @@ contains
           dmass=-mass/dt
           dnumber=-num/dt
         end if
-        PRW(i_qv, iproc)=-dmass
-        PRW(params%i_1m, iproc)=dmass
-        if (params%l_2m) PRW(params%i_2m, iproc)=dnumber
+        PRWS(i_qv, iproc, -dmass)
+#ifdef CASIM_GPU_FAULT_PRM_SET
+        if (iproc == i_idep%id) then   ! deliberate fault: idep's mass rate stored without its bit (reads as +0)
+          ws_pr(k, c, pslot(params%i_1m, iproc))=dmass
+          if (dmass /= 0.0_wp) then
+            CNT(61)
+          end if
+        else
+          PRWS(params%i_1m, iproc, dmass)
+        end if
+#else
+        PRWS(params%i_1m, iproc, dmass)
+#endif
+        if (params%l_2m) PRWS(params%i_2m, iproc, dnumber)
       end if
     end if
   end subroutine pt_i_idep
@@ -1195,7 +1274,11 @@ contains
               id=pl_id(iproc, il)
               do iq = i_qstart, i_nstart-1
                 s=pslot(iq, id)
+#ifdef CASIM_PT_PRM
+                if (s > 0) call pt_prw(k, c, s, pt_prv(k, c, s)*ratio)
+#else
                 if (s > 0) ws_pr(k, c, s)=ws_pr(k, c, s)*ratio
+#endif
               enddo
             end if
           end do
@@ -1232,13 +1315,13 @@ contains
           dmass=mass/dt
           if (params%l_2m)then
             dnumber=num/dt
-            PRW(ice_params%i_2m, iproc)=-dnumber
+            PRWS(ice_params%i_2m, iproc, -dnumber)
             if (rain_params%l_2m) then
-              PRW(rain_params%i_2m, iproc)=dnumber
+              PRWS(rain_params%i_2m, iproc, dnumber)
             end if
           end if
-          PRW(ice_params%i_1m, iproc)=-dmass
-          PRW(rain_params%i_1m, iproc)=dmass
+          PRWS(ice_params%i_1m, iproc, -dmass)
+          PRWS(rain_params%i_1m, iproc, dmass)
         else
           if (params%id==snow_params%id) then
             CNT(35)
@@ -1276,12 +1359,12 @@ contains
           if (dmass*dt > 0.95*mass) then ! we're pretty much removing everything
             dmass=mass/dt
           end if
-          PRW(params%i_1m, iproc)=-dmass
-          PRW(rain_params%i_1m, iproc)=dmass
+          PRWS(params%i_1m, iproc, -dmass)
+          PRWS(rain_params%i_1m, iproc, dmass)
           if (params%l_2m) then
             dnumber=dmass*num/mass
-            PRW(params%i_2m, iproc)=-dnumber
-            PRW(rain_params%i_2m, iproc)=dnumber
+            PRWS(params%i_2m, iproc, -dnumber)
+            PRWS(rain_params%i_2m, iproc, dnumber)
           end if
         end if
       end if
@@ -1331,7 +1414,11 @@ contains
             id=pl_id(iproc, ils)
             do iq = i_qstart, i_nstart-1
               s=pslot(iq, id)
+#ifdef CASIM_PT_PRM
+              if (s > 0) call pt_prw(k, c, s, pt_prv(k, c, s)*ratio)
+#else
               if (s > 0) ws_pr(k, c, s)=ws_pr(k, c, s)*ratio
+#endif
             enddo
           end if
         end do
@@ -1364,7 +1451,11 @@ contains
                 id=pl_id(iproc, ils)
                 do iq = i_nstart, i_m3start-1
                   s=pslot(iq, id)
+#ifdef CASIM_PT_PRM
+                  if (s > 0) call pt_prw(k, c, s, pt_prv(k, c, s)*ratio)
+#else
                   if (s > 0) ws_pr(k, c, s)=ws_pr(k, c, s)*ratio
+#endif
                 enddo
               end if
             end do
@@ -1411,7 +1502,7 @@ contains
     real(wp), intent(in) :: pr(NQMAX)
     integer :: iq
     do iq=1, NQMAX
-      PRW(iq, id)=pr(iq)
+      PRWS(iq, id, pr(iq))
     end do
   end subroutine pt_i_store
 

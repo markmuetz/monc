@@ -1105,7 +1105,7 @@ contains
     end if
 #ifdef CASIM_GPU_COUNT
     call casim_warm_pt_counts(cnt)
-    write(msg, '(A,I0,56(1X,I0))') "CASIMPT_CNT step ", tstep, cnt
+    write(msg, '(A,I0,*(1X,I0))') "CASIMPT_CNT step ", tstep, cnt
     write(*, '(A)') trim(msg)
 #endif
     !$acc parallel loop default(present)
