@@ -718,6 +718,12 @@
 #endif
             do c=1, nc
               do k=1, nz
+#ifndef CASIM_GPU_NO_SEDSKIP
+                if (pt_sedskip(k, c, k, k)) then   ! empty inactive point, no flux-out flag: no-op
+                  CNT(52)
+                  cycle
+                end if
+#endif
                 mc=min(c, nm)
                 nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
                 do iq=1, CASIM_PT_NQ
@@ -749,6 +755,32 @@
 #endif
           do c=1, nc
             do k=1, nz
+#ifndef CASIM_GPU_NO_SEDSKIP
+              ! empty inactive point, no flux out of k or into k from k+1: rates +0, te/dg unchanged; level 1
+              ! (ws_pw, ws_pc) never skipped. -DCASIM_GPU_FAULT_SEDSKIP_FLUX (deliberate fault): the k+1 term is dropped.
+#ifdef CASIM_GPU_FAULT_SEDSKIP_FLUX
+              if (k > 1 .and. pt_sedskip(k, c, k, k)) then
+#ifdef CASIM_GPU_COUNT
+                if (.not. pt_sedskip(k, c, k, min(k+1,nz))) then   ! deliberate fault active: skipped with a flux into k from k+1
+                  CNT(54)
+                end if
+#endif
+#else
+              if (k > 1 .and. pt_sedskip(k, c, k, min(k+1,nz))) then
+#endif
+                CNT(53)
+#ifdef CASIM_GPU_COUNT
+                act=.false.   ! skipped point with a non-zero tendency accumulator (the non-trivial branch)
+                do iq=1, CASIM_PT_NQ
+                  if (ws_t(k,c,iq) /= 0.0_wp) act=.true.
+                end do
+                if (act) then
+                  CNT(55)
+                end if
+#endif
+                cycle
+              end if
+#endif
               mc=min(c, nm)
               nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
               do iq=1, CASIM_PT_NQ

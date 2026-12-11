@@ -39,6 +39,33 @@
 #endif
   end function pt_active
 
+  !> Sedimentation skip: .true. where K3a (k1 = k2 = k) or K3b (k1 = k, k2 = min(k+1,nz)) is a no-op at
+  !! (k,c): inactive point (K1 mask of this substep), every hydrometeor slot of ws_q zero (-0 counts as zero), no
+  !! flux-out flag at levels k1 and k2. -DCASIM_GPU_FAULT_SEDSKIP_LEVEL1 (deliberate fault): the emptiness test is dropped.
+  logical function pt_sedskip(k, c, k1, k2)
+    !$acc routine seq
+    integer, intent(in) :: k, c, k1, k2
+    integer :: s
+    pt_sedskip=.false.
+    if (ws_act(k,c)) return
+#ifndef CASIM_GPU_FAULT_SEDSKIP_LEVEL1
+    if (ws_q(k,c,i_ql) /= 0.0_wp .or. ws_q(k,c,i_qr) /= 0.0_wp .or. ws_q(k,c,i_nl) /= 0.0_wp .or. &
+        ws_q(k,c,i_nr) /= 0.0_wp) return
+#if CASIM_PT_NQ == 12
+    if (ws_q(k,c,i_qi) /= 0.0_wp .or. ws_q(k,c,i_qs) /= 0.0_wp .or. ws_q(k,c,i_qg) /= 0.0_wp .or. &
+        ws_q(k,c,i_ni) /= 0.0_wp .or. ws_q(k,c,i_ns) /= 0.0_wp .or. ws_q(k,c,i_ng) /= 0.0_wp) return
+#endif
+#endif
+#if CASIM_PT_NQ == 12
+    do s=1, 5
+#else
+    do s=1, 2
+#endif
+      if (ws_fo(k1,c,s) .or. ws_fo(k2,c,s)) return
+    end do
+    pt_sedskip=.true.
+  end function pt_sedskip
+
   subroutine pt_dg_reset(d1, d2, d3, d4, d5, d6)
     !$acc routine seq
     real(wp), intent(out) :: d1, d2, d3, d4, d5, d6

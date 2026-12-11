@@ -377,6 +377,7 @@ contains
 #define CASIM_PT_STEP_NAME casim_warm_pt_step_w
 #define pt_qws pt_qws_w
 #define pt_active pt_active_w
+#define pt_sedskip pt_sedskip_w
 #define pt_dg_reset pt_dg_reset_w
 #define pt_dg_cond pt_dg_cond_w
 #define pt_tidy_qin pt_tidy_qin_w
@@ -400,6 +401,7 @@ contains
 #include "casim_warm_pt_rt.inc"
 #undef pt_qws
 #undef pt_active
+#undef pt_sedskip
 #undef pt_dg_reset
 #undef pt_dg_cond
 #undef pt_tidy_qin
