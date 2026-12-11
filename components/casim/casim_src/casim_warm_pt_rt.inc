@@ -39,9 +39,14 @@
 #endif
   end function pt_active
 
+#if (defined(CASIM_GPU_FAULT_SEDSKIP_FLUX) || defined(CASIM_GPU_FAULT_SEDSKIP_LEVEL1)) && !(defined(CASIM_GPU_SEDSKIP) && !defined(CASIM_GPU_NO_SEDSKIP))
+#error "CASIM_GPU_FAULT_SEDSKIP_FLUX / CASIM_GPU_FAULT_SEDSKIP_LEVEL1 need the skip on: add -DCASIM_GPU_SEDSKIP (and no -DCASIM_GPU_NO_SEDSKIP)"
+#endif
   !> Sedimentation skip: .true. where K3a (k1 = k2 = k) or K3b (k1 = k, k2 = min(k+1,nz)) is a no-op at
   !! (k,c): inactive point (K1 mask of this substep), every hydrometeor slot of ws_q zero (-0 counts as zero), no
   !! flux-out flag at levels k1 and k2. -DCASIM_GPU_FAULT_SEDSKIP_LEVEL1 (deliberate fault): the emptiness test is dropped.
+  !! Opt-in (-DCASIM_GPU_SEDSKIP; -DCASIM_GPU_NO_SEDSKIP still accepted and wins): exact on the GPU, but no CASIM gain on pc m0 in i2_tim
+  !! (K3a+K3b -0.01 ms, total not lower), so the default is the kernels without the skip. Deliberate-fault builds need -DCASIM_GPU_SEDSKIP.
   logical function pt_sedskip(k, c, k1, k2)
     !$acc routine seq
     integer, intent(in) :: k, c, k1, k2

@@ -718,7 +718,7 @@
 #endif
             do c=1, nc
               do k=1, nz
-#ifndef CASIM_GPU_NO_SEDSKIP
+#if defined(CASIM_GPU_SEDSKIP) && !defined(CASIM_GPU_NO_SEDSKIP)
                 if (pt_sedskip(k, c, k, k)) then   ! empty inactive point, no flux-out flag: no-op
                   CNT(52)
                   cycle
@@ -755,7 +755,7 @@
 #endif
           do c=1, nc
             do k=1, nz
-#ifndef CASIM_GPU_NO_SEDSKIP
+#if defined(CASIM_GPU_SEDSKIP) && !defined(CASIM_GPU_NO_SEDSKIP)
               ! empty inactive point, no flux out of k or into k from k+1: rates +0, te/dg unchanged; level 1
               ! (ws_pw, ws_pc) never skipped. -DCASIM_GPU_FAULT_SEDSKIP_FLUX (deliberate fault): the k+1 term is dropped.
 #ifdef CASIM_GPU_FAULT_SEDSKIP_FLUX
