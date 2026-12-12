@@ -190,6 +190,9 @@ module casim_mod
   ! default .false. = the column kernel, unchanged). casim_point_mask_mode: 0 per-point mask, 1 all points.
   ! casim_point_ws_nan: NaN-fill the workspace before each call. casim_point_count: active points per step (log).
   logical, save :: casim_pt=.false., pt_ws_nan=.false., pt_count=.false.
+  ! casim_point_dg_all_steps=.true. computes the process diagnostics on every step; the default
+  ! .false. computes them only on diagnostic sample steps
+  logical, save :: pt_dg_all=.false.
   integer, save :: pt_mask_mode=0, pk_nq=0   ! pk_nq: q slots of the pack arrays (casim_warm_pt_init)
   real(wp), allocatable :: pk_q(:,:,:), pk_dq(:,:,:), pk_tend(:,:,:), pk_surf(:,:), pk_dg(:,:,:), pk_w(:,:)
   real(wp), allocatable :: pk_rho(:,:), pk_p(:,:), pk_ex(:,:), pk_dz(:,:)
@@ -765,6 +768,8 @@ contains
          pt_ws_nan=options_get_logical(current_state%options_database, "casim_point_ws_nan")
     if (options_has_key(current_state%options_database, "casim_point_count")) &
          pt_count=options_get_logical(current_state%options_database, "casim_point_count")
+    if (options_has_key(current_state%options_database, "casim_point_dg_all_steps")) &
+         pt_dg_all=options_get_logical(current_state%options_database, "casim_point_dg_all_steps")
     if (.not. (option == 22000 .and. l_warm) .and. .not. (option == 22222 .and. .not. l_warm) .or. &
          aerosol_option /= 0 .or. cs_l_process .or. iopt_act /= 0) call log_master_log(LOG_ERROR, &
          "casim_point_kernels: option 22000 or 22222 with aerosol_option=0, iopt_act=0 only")
@@ -786,8 +791,8 @@ contains
          pk_dg(nzc, nxy_alloc, pt_ndg), pk_rho(nzc, 1), pk_p(nzc, 1), pk_ex(nzc, 1), pk_dz(nzc, 1))
     pk_dg=0.0_wp
     !$acc update device(pk_dg)
-    write(msg, '(A,I0,A,L1,A,L1)') "casim_point_kernels on: mask_mode=", pt_mask_mode, " ws_nan=", pt_ws_nan, &
-         " count=", pt_count
+    write(msg, '(A,I0,A,L1,A,L1,A,L1)') "casim_point_kernels on: mask_mode=", pt_mask_mode, " ws_nan=", pt_ws_nan, &
+         " count=", pt_count, " dg_all_steps=", pt_dg_all
     call log_master_log(LOG_WARN, trim(msg))
   end subroutine casim_point_setup
 
@@ -799,7 +804,7 @@ contains
     type(model_state_type), target, intent(inout) :: current_state
     integer :: nzl, ny, nx, ys, ye, xs, xe, nyi, ncol, c0, nc
     real(wp) :: dtwp
-    logical :: sfc_warm
+    logical :: sfc_warm, dgs
 
     if (current_state%timestep < 2 .and. (.not. current_state%reconfig_run)) return
     if (current_state%field_stepping == FORWARD_STEPPING) then
@@ -809,6 +814,19 @@ contains
       dtwp = 2.0*current_state%dtm
     end if
     sfc_warm = l_warm .or. .not. casdiags % l_surface_snow   ! surface precipitation as timestep_callback
+    ! Point path only: the process diagnostics (casim_monc_dgs) are computed only on diagnostic sample steps. Their
+    ! readers (casim_profile_dgs, a sample-only component, and the IO server's condensation_rate) run only on those steps; the
+    ! prognostic fields and surface_precip/cloudsed/rainsed do not depend on dg_on
+    dgs = gl_dg .and. (current_state%diagnostic_sample_timestep .or. pt_dg_all)
+#ifdef CASIM_GPU_FAULT_DG_LEVEL
+    dgs = .false.   ! deliberate fault: no diagnostics on sample steps either
+#endif
+#ifdef CASIM_GPU_FAULT_DG_INVERT
+    dgs = gl_dg .and. .not. current_state%diagnostic_sample_timestep   ! deliberate fault: only on non-sample steps
+#endif
+#ifdef CASIM_GPU_DGPOISON
+    if (casim_pt .and. gl_dg .and. .not. dgs) call casim_dgpoison()   ! debug: NaN into every dg array on non-sample steps
+#endif
     call passive_fields_to_device(dtwp)
     nzl=size(current_state%zth%data, 1); ny=size(current_state%zth%data, 2); nx=size(current_state%zth%data, 3)
     ys=current_state%local_grid%local_domain_start_index(Y_INDEX); ye=current_state%local_grid%local_domain_end_index(Y_INDEX)
@@ -835,12 +853,12 @@ contains
                  ini > 0))%data, current_state%sq(merge(ins, iqv, ins > 0))%data, current_state%sq(merge(ing, iqv, &
                  ing > 0))%data, &
                surface_precip, surface_cloudsed, surface_rainsed, &
-               gl_dg, casim_monc_dgs%precip, casim_monc_dgs%SurfaceRainR, casim_monc_dgs%SurfaceCloudR, &
+               dgs, casim_monc_dgs%precip, casim_monc_dgs%SurfaceRainR, casim_monc_dgs%SurfaceCloudR, &
                casim_monc_dgs%praut, casim_monc_dgs%pracw, casim_monc_dgs%prevp, casim_monc_dgs%pcond, &
                casim_monc_dgs%psedl, casim_monc_dgs%psedr, casim_monc_dgs%dth_cond_evap, &
                casim_monc_dgs%dqv_cond_evap, casim_monc_dgs%dth_total, casim_monc_dgs%dqv_total, &
                casim_monc_dgs%dqc, casim_monc_dgs%dqr)
-          if (gl_dg .and. .not. l_warm) call casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, .true., &
+          if (dgs .and. .not. l_warm) call casim_ice_dg_kernel(ny, nx, ys, xs, nyi, c0, nc, kls, kle, .true., &
                casdiags%l_surface_snow, casdiags%l_surface_graup, casdiags%l_precip, [casdiags%l_phomc, casdiags%l_pinuc, casdiags%l_pidep, casdiags%l_piacw, casdiags%l_pisub, casdiags%l_pimlt, &
                casdiags%l_psedi, casdiags%l_psmlt, casdiags%l_psaut, casdiags%l_psaci, casdiags%l_psacw, casdiags%l_psacr, casdiags%l_pssub, &
                casdiags%l_psdep, casdiags%l_pseds, casdiags%l_pgacw, casdiags%l_pgacs, casdiags%l_pgmlt, casdiags%l_pgsub, casdiags%l_psedg, casdiags%l_dqi, casdiags%l_dqs, casdiags%l_dqg], &
@@ -1175,6 +1193,59 @@ contains
       end if
     end do
   end subroutine casim_point_chunk
+
+#ifdef CASIM_GPU_DGPOISON
+  !> CASIM_GPU_DGPOISON (debug builds only): NaN into pk_dg and every allocated casim_monc_dgs array, on the
+  !! device (acc kernels; under mem:managed this is the one copy) and so also on the host. 3-D fields: levels kls..kle only. A non-sample-step reader, or a sample
+  !! step that does not rewrite an element it outputs, then shows NaN in an output.
+  subroutine casim_dgpoison()
+    use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan
+    real :: qn
+    real(wp) :: qnw
+    qn=ieee_value(qn, ieee_quiet_nan); qnw=ieee_value(qnw, ieee_quiet_nan)
+    if (allocated(pk_dg)) then
+      !$acc kernels default(present)
+      pk_dg(:,:,:)=qnw
+      !$acc end kernels
+    end if
+    call casim_dgp2(casim_monc_dgs%precip, qn); call casim_dgp2(casim_monc_dgs%SurfaceCloudR, qn)
+    call casim_dgp2(casim_monc_dgs%SurfaceRainR, qn); call casim_dgp2(casim_monc_dgs%SurfaceSnowR, qn)
+    call casim_dgp2(casim_monc_dgs%SurfaceGraupR, qn)
+    call casim_dgp3(casim_monc_dgs%phomc, qn); call casim_dgp3(casim_monc_dgs%pinuc, qn); call casim_dgp3(casim_monc_dgs%pidep, qn)
+    call casim_dgp3(casim_monc_dgs%psdep, qn); call casim_dgp3(casim_monc_dgs%piacw, qn); call casim_dgp3(casim_monc_dgs%psacw, qn)
+    call casim_dgp3(casim_monc_dgs%psacr, qn); call casim_dgp3(casim_monc_dgs%pisub, qn); call casim_dgp3(casim_monc_dgs%pssub, qn)
+    call casim_dgp3(casim_monc_dgs%pimlt, qn); call casim_dgp3(casim_monc_dgs%psmlt, qn); call casim_dgp3(casim_monc_dgs%psaut, qn)
+    call casim_dgp3(casim_monc_dgs%psaci, qn); call casim_dgp3(casim_monc_dgs%praut, qn); call casim_dgp3(casim_monc_dgs%pracw, qn)
+    call casim_dgp3(casim_monc_dgs%prevp, qn); call casim_dgp3(casim_monc_dgs%pgacw, qn); call casim_dgp3(casim_monc_dgs%pgacs, qn)
+    call casim_dgp3(casim_monc_dgs%pgmlt, qn); call casim_dgp3(casim_monc_dgs%pgsub, qn); call casim_dgp3(casim_monc_dgs%psedi, qn)
+    call casim_dgp3(casim_monc_dgs%pseds, qn); call casim_dgp3(casim_monc_dgs%psedr, qn); call casim_dgp3(casim_monc_dgs%psedg, qn)
+    call casim_dgp3(casim_monc_dgs%psedl, qn); call casim_dgp3(casim_monc_dgs%pcond, qn)
+    call casim_dgp3(casim_monc_dgs%dth_total, qn); call casim_dgp3(casim_monc_dgs%dth_cond_evap, qn)
+    call casim_dgp3(casim_monc_dgs%dqv_total, qn); call casim_dgp3(casim_monc_dgs%dqv_cond_evap, qn)
+    call casim_dgp3(casim_monc_dgs%dqc, qn); call casim_dgp3(casim_monc_dgs%dqr, qn); call casim_dgp3(casim_monc_dgs%dqi, qn)
+    call casim_dgp3(casim_monc_dgs%dqs, qn); call casim_dgp3(casim_monc_dgs%dqg, qn)
+  end subroutine casim_dgpoison
+
+  subroutine casim_dgp3(a, qn)
+    real, allocatable, intent(inout) :: a(:,:,:)
+    real, intent(in) :: qn
+    if (.not. allocated(a)) return
+    ! only the levels the kernels write (kls..kle); level 1 (and the top when casim_fix_levels) is never written by any kernel,
+    ! stays 0 from allocation, and is in the profile totals' output
+    !$acc kernels
+    a(kls:kle,:,:)=qn
+    !$acc end kernels
+  end subroutine casim_dgp3
+
+  subroutine casim_dgp2(a, qn)
+    real, allocatable, intent(inout) :: a(:,:)
+    real, intent(in) :: qn
+    if (.not. allocated(a)) return
+    !$acc kernels
+    a(:,:)=qn
+    !$acc end kernels
+  end subroutine casim_dgp2
+#endif
 
 #ifdef CASIM_GPU_DGCK
   !> CASIM_GPU_DGCK (debug builds only): after every step, per ice diagnostic field (the 23 level fields of
