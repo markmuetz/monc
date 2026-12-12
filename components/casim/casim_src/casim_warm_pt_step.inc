@@ -901,6 +901,47 @@
 
     ! K4a: query of the last substep (nsubsteps>1, before tidy2) and qtidy(tidy2), its sum and update_q
     if (nsubsteps > 1 .or. sw_tidy2) then
+#ifndef CASIM_GPU_NO_K4FUSE
+      ! K4a and K4b fused per point: te and qm stay in registers; ws_q and ws_t are not stored (dead
+      ! after K4b: K0 rewrites them next call, and the only other reader, pt_sedskip, runs in K3). -DCASIM_GPU_NO_K4FUSE: two kernels.
+#if CASIM_PT_NQ == 12
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, keep1, q, qm, te, qi, dd)
+#else
+      !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, keep1, q, qm, te, qi, dd)
+#endif
+      do c=1, nc
+        do k=1, nz
+          mc=min(c, nm)
+          nzl=nz; dgo=dg_on; mml=mask_mode   ! loop-private copies of dummies, see CASIM_PT_ACTUALS
+          do iq=1, CASIM_PT_NQ
+            q(iq)=ws_q(k,c,iq); qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq)
+          end do
+          CNT(CASIM_PT_NCNT)
+#ifndef CASIM_GPU_FAULT_K4_QUERY
+          if (nsubsteps > 1) then
+            call pt_query(cloud_params, q, dd(1), dd(2), dd(3))
+            call pt_query(rain_params, q, dd(4), dd(5), dd(6))
+#if CASIM_PT_NQ == 12
+              call pt_query(ice_params, q, dd(1), dd(2), dd(3))
+              call pt_query(snow_params, q, dd(1), dd(2), dd(3))
+              call pt_query(graupel_params, q, dd(1), dd(2), dd(3))
+#endif
+          end if
+#endif
+          stl=step_length   ! loop-private copy, see CASIM_PT_ACTUALS
+          if (sw_tidy2) call pt_qtidy(stl, m_exner(k,mc), q, qm, te)
+#ifdef CASIM_GPU_FAULT_K4
+          do iq=1, CASIM_PT_NQ
+            te(iq)=ws_t(k,c,iq)   ! deliberate fault: drops the tidy result
+          end do
+#endif
+          do iq=1, CASIM_PT_NQ
+            qi(iq)=q_in(k,c,iq)
+          end do
+#include "casim_warm_pt_k4b.inc"
+        end do
+      end do
+#else
 #if CASIM_PT_NQ == 12
       !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, q, qm, te, dd)
 #else
@@ -929,9 +970,13 @@
           end do
         end do
       end do
+#endif
     end if
 
     ! K4b: final tendency, surface rates, dg cond/evap
+#ifndef CASIM_GPU_NO_K4FUSE
+    if (.not. (nsubsteps > 1 .or. sw_tidy2)) then   ! else the fused K4 above did it
+#endif
 #if CASIM_PT_NQ == 12
     !$acc parallel loop gang vector collapse(2) default(present) firstprivate(dt, step_length, sed_length, inv_allsubs, nsubsteps, nsubseds) private(iq, mc, nzl, dgo, mml, act, stl, sdl, dgl, dgi, keep1, qm, te, qi)
 #else
@@ -944,38 +989,10 @@
         do iq=1, CASIM_PT_NQ
           qm(iq)=ws_qm(k,c,iq); te(iq)=ws_t(k,c,iq); qi(iq)=q_in(k,c,iq)
         end do
-        do iq=1, CASIM_PT_NQ
-          te(iq)=te(iq)+qm(iq)- qi(iq)-dq(k,c,iq)*dt
-          te(iq)=te(iq)/dt
-          tend(k,c,iq)=te(iq)
-        end do
-#ifdef CASIM_GPU_DEBUG
-        if (.not. all(abs(te) < huge(1.0_wp))) print '(A,2I6,6ES12.4,/,6ES12.4,/,6ES12.4,/,ES12.4)', 'CASIMPT_DBG K4', k, c, &
-             te, qm, qi, dt
-#endif
-        if (k == 1) then
-          ws_pc(c,1) = ws_pc(c,1) * inv_allsubs
-          ws_pc(c,2) = ws_pc(c,2) * inv_allsubs
-#if CASIM_PT_NQ == 12
-            ws_pc(c,3) = ws_pc(c,3) * inv_allsubs
-            ws_pc(c,4) = ws_pc(c,4) * inv_allsubs
-            ws_pc(c,5) = ws_pc(c,5) * inv_allsubs
-#endif
-          ws_pc(c,2) = ws_pc(c,1) + ws_pc(c,2)
-          surf(c,1)=ws_pc(c,1); surf(c,2)=ws_pc(c,2)
-#if CASIM_PT_NQ == 12
-            ws_pc(c,4) = ws_pc(c,3) + ws_pc(c,4) + ws_pc(c,5)
-            surf(c,3)=ws_pc(c,4); surf(c,4)=ws_pc(c,5)
-#endif
-        end if
-        keep1=nsubsteps == 1 .and. nsubseds == 1   ! loop-private actual (see stl)
-        ! dg elements through loop-private copies (see CASIM_PT_ACTUALS)
-        if (dgo) then
-          dgl(4)=dg(k,c,4); dgl(7)=dg(k,c,7); dgl(8)=dg(k,c,8)
-          call pt_dg_cond(keep1, dgl(4), 1.0_wp/m_exner(k,mc), &
-               dgl(7), dgl(8))
-          dg(k,c,4)=dgl(4); dg(k,c,7)=dgl(7); dg(k,c,8)=dgl(8)
-        end if
+#include "casim_warm_pt_k4b.inc"
       end do
     end do
+#ifndef CASIM_GPU_NO_K4FUSE
+    end if
+#endif
   end subroutine CASIM_PT_STEP_NAME

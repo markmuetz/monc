@@ -56,9 +56,9 @@ module casim_warm_pt
 #error "CASIM_GPU_FAULT_PRM_CLR / CASIM_GPU_FAULT_PRM_SET need the mask: no -DCASIM_GPU_NO_PRMASK"
 #endif
 #ifdef CASIM_PT_PRM
-  integer, parameter, public :: CASIM_PT_NCNT=62   ! 57-60 activity at KI3 entry, 61-62 deliberate faults
+  integer, parameter, public :: CASIM_PT_NCNT=63   ! 57-60 mask activity at KI3 entry, 61-62 deliberate faults, 63 fused K4 points
 #else
-  integer, parameter, public :: CASIM_PT_NCNT=56
+  integer, parameter, public :: CASIM_PT_NCNT=57   ! 57 fused K4 points
 #endif
   ! ice: slots of (q slot, process id) pairs written by the point routines, process lists (gpl_*) of
   ! ensure_saturated / ensure_positive / sum_procs: 1 gpl_1, 2 gpl_2, 3 gpl_3, 4 gpl_5, 5 gpl_6, 6 gpl_8, 7 gpl_9,
