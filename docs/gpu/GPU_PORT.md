@@ -15,7 +15,8 @@ The history starts at upstream MONC (MetOffice/monc, commit 21d9a53) and contain
    messages (IO server and forthread races, a crash without the IO server, a GCC 13/14 workaround, procedure-pointer
    changes for nvfortran);
 3. a one-line fix to `registry.F90` that restores the gfortran build after the procedure-pointer change;
-4. sixteen commits of the port itself.
+4. sixteen commits of the port itself, and their documents;
+5. on branch `gpu-casim-current` only: five later commits to the CASIM point kernels, and the CASIM documents.
 
 This history is a condensed, scrubbed regrouping of the development history. The intermediate commits are
 build-checked only: every commit builds with gfortran (except the EPCC procedure-pointer commit, which the next
@@ -69,7 +70,8 @@ was not read aborts.
   copies of the CASIM module variables (`casim_device_sync.F90`, generated), and with the warm and ice process
   diagnostics;
 - point kernels (`casim_point_kernels=.true.`): one thread per (level, column), for option 22000 (warm) and 22222
-  (ice); the ice kernels run over a compacted list of active points.
+  (ice); the ice kernels run over a compacted list of active points. Start with `casim/README.md` (hand-over) and
+  `casim/DEAD_ENDS.md` (what did not work).
 
 Both paths support double-moment cloud and rain (and ice, snow and graupel for 22222) with fixed cloud number
 (`iopt_act=0`) and no aerosol processing (`aerosol_option=0`); other settings stop with an error.
@@ -138,6 +140,9 @@ CASIM point-kernel variants. The defaults are the tested layout; these exist for
 | `CASIM_GPU_NO_COMPACT` | ice kernels use masked loops over all points instead of the compacted active list |
 | `CASIM_GPU_NO_DGPT` | ice diagnostics with one thread per column instead of the (column, level) kernel |
 | `CASIM_GPU_KI3RT` | run-time slot bound in the KI3 loops (slower); `CASIM_GPU_NO_KI3RT` forces the compile-time bound even when it is set |
+| `CASIM_GPU_SEDSKIP` | skip sedimentation work at empty, inactive points (same results, no measured gain on the ice case) |
+| `CASIM_GPU_NO_PRMASK` | zero every ice rate slot instead of keeping a written mask |
+| `CASIM_GPU_NO_K4FUSE` | final tidy and final tendency as two kernels |
 | `CASIM_GPU_COUNT` | per-step branch counters, printed as `CASIMPT_CNT` lines |
 | `CASIM_GPU_DEBUG` | debug prints in the point kernels |
 | `CASIM_GPU_DGCK` | per-step checksum and exact hash of each CASIM diagnostic field |
@@ -211,6 +216,7 @@ Options read only if present (default = value in the code when the key is absent
 | `casim_point_kernels` | `.false.` | CASIM point kernels (needs casim in `gpu_components` or `twin_components`) |
 | `casim_point_mask_mode` | `0` | point path: 0 per-point mask, 1 all points |
 | `casim_point_ws_nan` | `.false.` | point path: NaN-fill the workspace before each call |
+| `casim_point_dg_all_steps` | `.false.` | point path: compute the process diagnostics on every step even with `only_compute_on_sample_timestep=.true.` |
 | `casim_point_count` | `.false.` | point path: log one `CASIMPT_ACT` line per step and rank: step, process substeps, sedimentation substeps, active points, points |
 
 Environment variables: `MONC_SEED_OFFSET` shifts the random-noise seeds (ensemble members); `MONC_MEMPROBE_STEPS`
